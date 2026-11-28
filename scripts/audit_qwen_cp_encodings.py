@@ -113,6 +113,121 @@ def audit(encodings, dlc, groups):
     return report
 
 
+VIEW_OPS = ("Cast", "Reshape", "Unsqueeze", "Squeeze", "Identity")
+
+
+def align_views(encodings, model):
+    """Copy the nearest upstream encoding onto tensors that only reshape or cast.
+
+    QAIRT folds these view ops; when the folded tensor keeps its own encoding but
+    the hardware reuses the input buffer, the difference between the two zero
+    points shows up as a constant shift on device. Giving the view the upstream
+    grid makes the fold harmless (and is a no-op for a true requantization).
+    """
+    graph = onnx.load(model, load_external_data=False).graph
+    rows = {row["name"]: dict(row) for row in encodings}
+    producers = {output: node for node in graph.node for output in node.output}
+    consumers = {}
+    for node in graph.node:
+        for name in node.input:
+            consumers.setdefault(name, []).append(node)
+
+    def ancestor(name, seen=None):
+        if name in rows:
+            return name
+        seen = set() if seen is None else seen
+        if name in seen:
+            return None
+        seen.add(name)
+        node = producers.get(name)
+        if node is None:
+            return None
+        if node.op_type in VIEW_OPS:
+            return ancestor(node.input[0], seen)
+        if node.op_type == "Concat":
+            sources = {ancestor(source, seen) for source in node.input}
+            sources.discard(None)
+            return sources.pop() if len(sources) == 1 else None
+        return None
+
+    def view_source(name):
+        """Nearest quantized grid behind a view op, or None for a real compute op."""
+        node = producers.get(name)
+        if node is None:
+            return None
+        if node.op_type in VIEW_OPS:
+            return ancestor(node.input[0])
+        if node.op_type == "Concat":
+            sources = {ancestor(source) for source in node.input}
+            sources.discard(None)
+            return sources.pop() if len(sources) == 1 else None
+        return None
+
+    changed = []
+    for row in encodings:
+        source = view_source(row["name"])
+        if source is None or source == row["name"]:
+            continue
+        target = rows[source];
+        if isinstance(target["y_scale"], list) or isinstance(row["y_scale"], list):
+            continue
+        if row["y_scale"] == target["y_scale"] and row.get("y_zero_point") == target.get("y_zero_point"):
+            continue
+        updated = rows[row["name"]]
+        updated["y_scale"] = target["y_scale"]
+        if "y_zero_point" in target:
+            updated["y_zero_point"] = target["y_zero_point"]
+        else:
+            updated.pop("y_zero_point", None)
+        updated["output_dtype"] = target.get("output_dtype", row.get("output_dtype", "uint16"))
+        changed.append(row["name"])
+    return list(rows.values()), sorted(changed)
+
+
+def align_repeat_sources(encodings, model):
+    """Push a symmetric consumer grid back onto the repeated KV-concat source.
+
+    QAIRT folds the GQA head repeat. When the concat keeps an asymmetric grid and
+    the consumer (P@V) expects a symmetric one, the folded copy reinterprets the
+    buffer and shifts the cached positions by (zero_point_in - zero_point_out) *
+    scale. Moving the consumer grid onto the concat makes the fold exact.
+    """
+    graph = onnx.load(model, load_external_data=False).graph
+    producers = {output: node for node in graph.node for output in node.output}
+    rows = {row["name"]: dict(row) for row in encodings}
+    changed = []
+    for node in graph.node:
+        if node.op_type != "Reshape" or len(node.output) != 1 or node.output[0] not in rows:
+            continue
+        target = rows[node.output[0]]
+        if isinstance(target["y_scale"], list) or target.get("y_zero_point") not in (32768, None):
+            continue
+        chain, name, seen = [], node.input[0], set()
+        while name in producers and name not in seen:
+            seen.add(name)
+            parent = producers[name]
+            repeated = parent.op_type in ("Unsqueeze", "Identity", "Expand") or (
+                parent.op_type == "Concat" and len(set(parent.input)) == 1)
+            if not repeated:
+                break
+            chain.append(name)
+            name = parent.input[0]
+        if name not in rows or not chain:
+            continue
+        source = rows[name]
+        if source["y_scale"] == target["y_scale"] and source.get("y_zero_point") == target.get("y_zero_point"):
+            continue
+        for row_name in [name, *chain]:
+            row = rows[row_name]
+            row["y_scale"] = target["y_scale"]
+            if "y_zero_point" in target:
+                row["y_zero_point"] = target["y_zero_point"]
+            else:
+                row.pop("y_zero_point", None)
+            changed.append(row_name)
+    return list(rows.values()), sorted(set(changed))
+
+
 def align(encodings, dlc, groups, strategy):
     rows = {row["name"]: dict(row) for row in encodings}
     changed = []
@@ -135,28 +250,42 @@ def align(encodings, dlc, groups, strategy):
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--encodings", type=Path, required=True)
-    cli.add_argument("--dlc-info", type=Path, required=True)
+    cli.add_argument("--dlc-info", type=Path)
     cli.add_argument("--model", type=Path, required=True)
     cli.add_argument("--report", type=Path)
+    cli.add_argument("--align-views-target", type=Path)
+    cli.add_argument("--align-repeats", type=Path, help="Write encodings with repeat sources on the consumer grid")
     cli.add_argument("--align", type=Path, help="Write alias-consistent encodings here")
     cli.add_argument("--strategy", choices=("max", "min"), default="max")
+    cli.add_argument("--align-views", action="store_true",
+                     help="Give view ops (Cast/Reshape/Unsqueeze/Squeeze/Identity) their upstream grid")
     args = cli.parse_args()
     encodings = read_encodings(args.encodings)
-    dlc = read_dlc_info(args.dlc_info)
-    if not dlc:
+    dlc = read_dlc_info(args.dlc_info) if args.dlc_info else {}
+    if args.dlc_info and not dlc:
         raise SystemExit("No tensor encodings found in the DLC info log")
     groups = alias_groups(args.model)
-    report = audit(encodings, dlc, groups)
-    report.update(encodings=str(args.encodings), dlc_info=str(args.dlc_info), model=str(args.model),
-                  alias_groups=len(groups))
-    print(f"{report['scale_mismatch_count']} scale mismatches, {len(report['split_alias_groups'])} split alias groups, "
-          f"{len(report['dropped_tensors'])} encodings folded away")
-    if args.report:
-        atomic_write(args.report, encode(report))
+    if dlc:
+        report = audit(encodings, dlc, groups)
+        report.update(encodings=str(args.encodings), dlc_info=str(args.dlc_info), model=str(args.model),
+                      alias_groups=len(groups))
+        print(f"{report['scale_mismatch_count']} scale mismatches, {len(report['split_alias_groups'])} split alias groups, "
+              f"{len(report['dropped_tensors'])} encodings folded away")
+        if args.report:
+            atomic_write(args.report, encode(report))
     if args.align:
         aligned, changed = align(encodings, dlc, groups, args.strategy)
         write_encodings(args.encodings, aligned, args.align)
         print(f"{args.align} ({len(changed)} alias tensors aligned to the {args.strategy} scale)")
+    if args.align_repeats:
+        aligned, changed = align_repeat_sources(encodings, args.model)
+        write_encodings(args.encodings, aligned, args.align_repeats)
+        print(f"{args.align_repeats} ({len(changed)} repeat-source tensors on the consumer grid)")
+    if args.align_views:
+        aligned, changed = align_views(encodings, args.model)
+        target = args.align_views_target or args.encodings.with_name(args.encodings.stem + "-views.encodings")
+        write_encodings(args.encodings, aligned, target)
+        print(f"{target} ({len(changed)} view tensors aligned to the upstream grid)")
 
 
 if __name__ == "__main__":
