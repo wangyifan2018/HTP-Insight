@@ -222,3 +222,29 @@ prefixes=runs/qwen3-tts-0.6b/talker-prefixes
 注意力路径几乎不影响结果，权重也不是瓶颈；token0（第 2–4 层）的残差幅值分布是 p50 4.6、p99 34、p99.9 563、max 14010，逐张量 16 位编码的步长因此是 0.43，典型元素只剩约 10 个量化级。范围被极少数离群元素撑开，这是 16 位 per-tensor 量化的结构性限制，不是某个算子实现的问题。
 
 TF-enhanced 校准范围（`--quant-scheme tf_enhanced`）在同一批样本上只有 2/12，比 min-max 更差，不采用。把 token0 流（161 个激活）换成 float16 复算是 **11/12**、logits 0.183、K 0.019、V 0.011，数值上已经够用；但 AIMET 的 2.0.0 编码文件不写 float16 行（本次导出仍是 663 条 uint16 + 36 条 int8），混合精度 DLC 需要另找编码表达方式，这是下一步要先验证的转换问题。
+
+## 宿主提交开销的实测（SM6650）
+
+在跑融合图之前先把“每次提交的固定开销”量出来。`scripts/time_qwen_cp_dlc_android.py` 用同一条链路（`qnn-net-run --num_inferences N --profiling_level basic` → `qnn-profile-viewer`）取每次执行的 NETRUN 与后端计时，解析 `profile.csv` 里每个 inference 的 `EXECUTE` 行。
+
+当前 W8A16 首步图（入口拆分 + 分块归约，12 次连续执行，SM6650）：
+
+| 指标（每次提交） | p50 | p95 | 最小 | 最大 |
+| --- | ---: | ---: | ---: | ---: |
+| NETRUN 执行总时长 | 16.76 ms | 21.69 ms | 11.62 ms | 22.84 ms |
+| 加速器执行（Accelerator） | 13.72 ms | 14.08 ms | 9.40 ms | 14.29 ms |
+| RPC 往返 | 15.27 ms | 15.87 ms | 11.29 ms | 15.94 ms |
+
+NETRUN 总时长减去加速器时间是每次提交的固定开销：**p50 3.05 ms**（其中 RPC 往返减去加速器为 1.66 ms）。这是 `qnn-net-run` 的量法，包含它自己每次读写张量文件的 I/O，比绑定缓冲区后的应用内 `QnnGraph_execute` 偏高，只能当上界。
+
+按同一批数学量外推（15 步一帧、步间不共享提交）：
+
+| 提交方式 | 估计整帧 | 相对 15 次提交 |
+| --- | ---: | ---: |
+| 15 次提交 | 251 ms | — |
+| 3 次提交（五步一组） | 215 ms | −36 ms（−14%） |
+| 1 次提交 | 209 ms | −43 ms（−17%） |
+
+这里用的是**首步（两 token prefill）**的数学时间，第 2–15 步是单 token 解码、更便宜，真实帧里数学占比更低、固定开销占比更高，融合的相对收益会比上表更大；反过来，应用内绑定缓冲区会削掉文件 I/O 那部分，绝对收益会小一些。两个方向都还没有实测，必须用真正的融合 DLC 复核。
+
+顺带确认了两件会挡住 A/B 的事：`static-decode-preflight/code_predictor.aimet-w8a16.dlc`（15 次提交的单步基线）在设备上 `createGraphsFromIrGraph failed`、`OpConfig` 校验失败，不能直接当基线；一算子小图也不 compose，说明固定开销只能从真实图的两档提交方式对比里测，不能用玩具图代替。要做真正的 15 vs 3 vs 1 对比，需要先把现有 HTP 适配（整数注意力、外部/分层 mask、逐 token 拆分、分块归约）移植到单 token 解码步和五步分组导出，让三档图都能在 SM6650 上起图。
