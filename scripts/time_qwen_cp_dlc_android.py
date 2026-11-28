@@ -58,6 +58,7 @@ def main():
     parser.add_argument("--outputs", nargs="*", default=[], help="Output tensors to read back")
     parser.add_argument("--expect", type=Path, help="NPZ of expected outputs, indexed per inference")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--timeout", type=int, default=180, help="Seconds allowed for the on-device run")
     args = parser.parse_args()
     if bool(args.feeds) == bool(args.inputs):
         parser.error("Pass either --feeds or --inputs")
@@ -80,7 +81,7 @@ def main():
             files[name] = Path(path)
         if not 2 <= args.inferences <= 200:
             parser.error("--inferences must be 2..200")
-    runner = AndroidRunner(args.adb, args.serial, args.sdk, "v73", 180)
+    runner = AndroidRunner(args.adb, args.serial, args.sdk, "v73", args.timeout)
     if runner.adb(["get-state"]) != "device" or runner.shell(["getprop", "ro.soc.model"]) != "SM6650":
         raise SystemExit("Expected the authorized SM6650 device")
     remote = runner.shell(["mktemp", "-d", "/data/local/tmp/htp-insight.XXXXXX"])
