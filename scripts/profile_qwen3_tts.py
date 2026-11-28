@@ -20,16 +20,16 @@ FILES = {
 }
 
 
-def fetch(root: Path, host: str):
-    root.mkdir(parents=True, exist_ok=True)
-    for name, checksum in FILES.items():
+def fetch(root: Path, host: str, files=FILES):
+    for name, checksum in files.items():
         target = root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
         if target.is_file():
             with target.open("rb") as stream:
                 if hashlib.file_digest(stream, "sha256").hexdigest() == checksum:
                     continue
             raise ValueError(f"SHA-256 mismatch in existing {target}")
-        with tempfile.NamedTemporaryFile(dir=root, delete=False) as stream:
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
             partial = Path(stream.name)
             try:
                 expected = hashlib.sha256()

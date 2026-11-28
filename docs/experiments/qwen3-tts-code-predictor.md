@@ -1,5 +1,7 @@
 # Qwen3-TTS 12Hz 0.6B Code Predictor
 
+每帧 15 次宿主调用的合图、逐码验收及 QAIRT 预检见 [单图 greedy 实验](qwen3-tts-greedy-frame.md)。
+
 本轮扩展选择 0.6B Base 的 Code Predictor。Qwen 官方配置给出 5 个 Transformer 层、8 个 KV Head、128 维 Head 和 2,048 个 codebook logits。本地用固定版本的社区 ONNX 导出，只下载 `code_predictor.onnx` 和它的外置张量，下载后核对两份 SHA-256。运行只覆盖 Code Predictor 子图。 [Qwen 官方配置](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base/blob/c27fe8aa05b732b1376d0f6a1e522fbccb84abbd/config.json) · [固定版本 ONNX](https://huggingface.co/romara-labs/Qwen3-TTS-12Hz-0.6B-Base-ONNX/tree/aee727788cab0154fcf663a9cc1aec2616704eca)
 
 ```bash

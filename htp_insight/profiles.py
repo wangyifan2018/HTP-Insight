@@ -206,12 +206,16 @@ ADAPTERS: dict[str, ProfileAdapter] = {
 }
 
 
-def make_session(model, profiling=False, prefix=None):
+def make_session(model, profiling=False, prefix=None, *, low_memory=False):
     options = ort.SessionOptions()
     options.intra_op_num_threads = 1
     options.inter_op_num_threads = 1
     options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
     options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    if low_memory:
+        options.enable_cpu_mem_arena = False
+        options.enable_mem_pattern = False
+        options.add_session_config_entry("session.disable_prepacking", "1")
     options.enable_profiling = profiling
     if prefix is not None:
         options.profile_file_prefix = str(prefix)
