@@ -1,0 +1,187 @@
+"""Quantize the Qwen3-TTS Code Predictor first step and replay held-out prefixes.
+
+Runs under the local AIMET ONNX environment (runs/aimet-env). The Code Predictor
+step graph is quantized as W8A16: int8 per-channel weights and 16-bit unsigned
+per-tensor activations, matching the QAIRT DLC compiled from the same encodings.
+The Q/DQ model is replayed on CPU with optional intermediate taps so FP32, CPU
+Q/DQ and SM6650 results can be compared tensor by tensor.
+"""
+
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+import onnx
+
+OUTPUTS = ["codes", "frame_logits", "final_keys", "final_values"]
+TAP_SUFFIXES = (
+    "input_layernorm/Mul_1_output_0",
+    "self_attn/q_norm/Mul_1_output_0",
+    "self_attn/k_norm/Mul_1_output_0",
+    "self_attn/MatMul_output_0",
+    "self_attn/Softmax_output_0",
+    "self_attn/MatMul_1_output_0",
+    "self_attn/Reshape_7_output_0",
+    "self_attn/o_proj/MatMul_output_0",
+    "Add_output_0/Token0",
+    "Add_output_0/Token1",
+    "post_attention_layernorm/Token0/Mul_1_output_0",
+    "post_attention_layernorm/Token1/Mul_1_output_0",
+    "mlp/Token0/down_proj/MatMul_output_0",
+    "mlp/Token1/down_proj/MatMul_output_0",
+    "Add_1_output_0/Token0",
+    "Add_1_output_0/Token1",
+)
+
+
+def tap_tensors(layers):
+    return [f"prefill//model/layers.{layer}/{name}" for layer in layers for name in TAP_SUFFIXES]
+
+
+def read_feeds(work, prefixes, masks, split):
+    feeds = []
+    for index, prefix in enumerate(prefixes):
+        feed = ({f"prefix_token_{token}": prefix[:, token:token + 1, :] for token in range(2)}
+                if split else {"prefix_embeds": prefix})
+        feed.update(masks[index] if isinstance(masks, list) else masks)
+        feeds.append(feed)
+    return feeds
+
+
+def masks_from(work):
+    path = Path(work) / "attention-mask.npy"
+    if not path.is_file():
+        return {}
+    mask = np.load(path, allow_pickle=False)
+    if mask.ndim == 4:
+        return {"attention_mask": mask}
+    return {f"attention_mask_{i}": row for i, row in enumerate(mask)}
+
+
+def resolve(model, names):
+    """Map logical tensor names to the tensor the Q/DQ export actually exposes."""
+    produced = {out for node in model.graph.node for out in node.output}
+    resolved = {}
+    for name in names:
+        for candidate in (name + "_updated", name + "_qdq", name):
+            if candidate in produced:
+                resolved[name] = candidate
+                break
+        else:
+            raise ValueError(f"No Q/DQ tensor for {name}")
+    return resolved
+
+
+def errors(reference, actual):
+    error = np.abs(actual.astype(np.float64) - reference)
+    return float(error.mean()), float(error.max())
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--work", type=Path, required=True)
+    cli.add_argument("--model", type=Path)
+    cli.add_argument("--encodings", type=Path, help="Load saved W8A16 encodings instead of calibrating")
+    cli.add_argument("--calibrate", action="store_true", help="Calibrate on calibration.npy")
+    cli.add_argument("--save-encodings", type=Path)
+    cli.add_argument("--encoding-version", default="2.0.0", help="AIMET encoding schema to export")
+    cli.add_argument("--layers", default="", help="Comma separated layer indices to tap")
+    cli.add_argument("--output", type=Path, required=True, help="Directory for numeric.json and taps.npz")
+    cli.add_argument("--limit", type=int)
+    cli.add_argument("--fp32-weights", action="store_true",
+                     help="Disable weight quantization to separate weight from activation error")
+    args = cli.parse_args()
+    if args.model is None:
+        args.model = Path(json.loads((args.work / "fp32.json").read_bytes())["model"])
+    if bool(args.encodings) == bool(args.calibrate):
+        cli.error("Pass exactly one of --encodings or --calibrate")
+
+    from aimet_onnx.quantsim import QuantizationSimModel, load_encodings_to_sim
+
+    report = json.loads((args.work / "fp32.json").read_bytes())
+    split = bool(report.get("split_prefix_input"))
+    inputs = {f"prefix_token_{token}": (1, 1, 1024) for token in range(2)} if split else \
+        {"prefix_embeds": (1, 2, 1024)}
+    masks = masks_from(args.work)
+    inputs.update({name: tuple(mask.shape) for name, mask in masks.items()})
+    holdouts = np.load(args.work / "holdouts.npy", allow_pickle=False)
+    if args.limit:
+        holdouts = holdouts[:args.limit]
+    feeds = read_feeds(args.work, holdouts, masks, split)
+
+    sim = QuantizationSimModel(onnx.load(args.model, load_external_data=True), dummy_input=inputs,
+                               param_type="int8", activation_type="int16")
+    mismatches, dropped = [], 0
+    if args.encodings:
+        # The exported schema also lists tensors the simulator never quantizes
+        # (Reshape views); the 2.0.0 loader rejects those names outright.
+        document = json.loads(Path(args.encodings).read_bytes())
+        known = set(sim.qc_quantize_op_dict)
+        kept = [row for row in document["encodings"] if row["name"] in known]
+        dropped = len(document["encodings"]) - len(kept)
+        document["encodings"] = kept
+        mismatches = load_encodings_to_sim(sim, document, strict=False)
+    else:
+        calibration = np.load(args.work / "calibration.npy", allow_pickle=False)
+        calibration_feeds = read_feeds(args.work, calibration, masks, split)
+        sim.compute_encodings(lambda session, data: [session.run(None, feed) for feed in data],
+                              calibration_feeds)
+    if args.save_encodings:
+        args.save_encodings.parent.mkdir(parents=True, exist_ok=True)
+        sim.export(str(args.save_encodings.parent), args.save_encodings.stem, export_model=False,
+                   encoding_version=args.encoding_version)
+    if args.fp32_weights:
+        for name in sim.param_names:
+            sim.qc_quantize_op_dict[name].enabled = False
+    qdq = sim.to_onnx_qdq()
+    layers = [int(value) for value in args.layers.split(",") if value != ""]
+    tap_names = resolve(qdq, [*OUTPUTS, *tap_tensors(layers)] if layers else OUTPUTS)
+    taps = {name: tensor for name, tensor in tap_names.items() if name not in OUTPUTS}
+    graph = qdq.graph
+    declared = {value.name for value in graph.output}
+    # AIMET leaves a Q/DQ chain dangling when the ONNX graph output still points
+    # at the pre-quantization tensor. Expose the dequantized tensor explicitly so
+    # the replay reports what the compiled DLC actually produces.
+    for name, tensor in tap_names.items():
+        if tensor not in declared:
+            graph.output.append(onnx.helper.make_tensor_value_info(tensor, onnx.TensorProto.FLOAT, None))
+            declared.add(tensor)
+            if name in OUTPUTS:
+                print(f"added quantized output {tensor}")
+
+    import onnxruntime as ort
+    session = ort.InferenceSession(qdq.SerializeToString(), providers=["CPUExecutionProvider"])
+    outputs = [tap_names[name] for name in OUTPUTS] + [tap_names[name] for name in taps]
+    reference = np.load(args.work / "reference.npz", allow_pickle=False)
+    cases, collected = [], {}
+    for index, feed in enumerate(feeds):
+        result = session.run(outputs, feed)
+        actual = dict(zip([*OUTPUTS, *taps], result))
+        expected = {name: reference[name][index] for name in OUTPUTS}
+        case = {"reference_code": int(expected["codes"].item()), "code": int(actual["codes"].item())}
+        case["logits_mean_abs"], case["logits_max_abs"] = errors(expected["frame_logits"], actual["frame_logits"])
+        logits = np.asarray(actual["frame_logits"])[:, -1, :]
+        top = np.partition(logits, -2, axis=-1)[..., -2:]
+        case["replay_top2_margin"] = float((top[..., 1] - top[..., 0]).item())
+        for name in OUTPUTS[2:]:
+            tokens = np.mean(np.abs(actual[name].astype(np.float64) - expected[name]), axis=(1, 2, 4))
+            case[f"{name}_token_mae"] = tokens.tolist()
+            case[f"{name}_mae"] = float(np.mean(tokens))
+        cases.append(case)
+        for name in taps:
+            collected.setdefault(name, []).append(actual[name])
+    args.output.mkdir(parents=True, exist_ok=True)
+    np.savez(args.output / "taps.npz", **{name: np.stack(rows) for name, rows in collected.items()})
+    document = {
+        "platform": "AIMET Q/DQ CPU", "model": str(args.model), "encodings": str(args.encodings or "calibrated"),
+        "case_count": len(cases), "matched_codes": sum(case["code"] == case["reference_code"] for case in cases),
+        "setting_mismatches": len(mismatches), "unquantized_rows_dropped": dropped,
+        "layers_tapped": layers, "cases": cases,
+    }
+    (args.output / "numeric.json").write_text(json.dumps(document, indent=2))
+    print(f"{document['matched_codes']}/{len(cases)} codes; {len(mismatches)} setting mismatches; {args.output}")
+
+
+if __name__ == "__main__":
+    main()
