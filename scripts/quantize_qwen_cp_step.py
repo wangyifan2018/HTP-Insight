@@ -87,6 +87,7 @@ def main():
     cli.add_argument("--save-encodings", type=Path)
     cli.add_argument("--encoding-version", default="2.0.0", help="AIMET encoding schema to export")
     cli.add_argument("--layers", default="", help="Comma separated layer indices to tap")
+    cli.add_argument("--tap-names", default="", help="Comma separated full tensor names to tap")
     cli.add_argument("--output", type=Path, required=True, help="Directory for numeric.json and taps.npz")
     cli.add_argument("--limit", type=int)
     cli.add_argument("--feeds", type=Path, help="NPZ of named input arrays instead of the prefill contract")
@@ -179,7 +180,11 @@ def main():
             raise SystemExit("--disable-quant matched no activation quantizer")
     qdq = sim.to_onnx_qdq()
     layers = [int(value) for value in args.layers.split(",") if value != ""]
-    tap_names = resolve(qdq, [*OUTPUTS, *tap_tensors(layers)] if layers else OUTPUTS)
+    explicit = [name for name in args.tap_names.split(",") if name]
+    if explicit:
+        tap_names = resolve(qdq, [*OUTPUTS, *explicit])
+    else:
+        tap_names = resolve(qdq, [*OUTPUTS, *tap_tensors(layers)] if layers else OUTPUTS)
     taps = {name: tensor for name, tensor in tap_names.items() if name not in OUTPUTS}
     graph = qdq.graph
     declared = {value.name for value in graph.output}
