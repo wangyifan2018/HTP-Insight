@@ -74,3 +74,30 @@ QAIRT 2.50.40 成功转换三个 FP32 DLC，约为 373、381、381 MiB。只将�
 RMSNorm 最小图将最后一维的 `ReduceMean` 改为 `ReduceSum × (1/1024)`。这样 QAIRT 保留了基础算子路径，W8A8 和 W8A16 DLC 均能在 SM6650 执行。FP32 最小图与原算子输出逐元素一致。初次量化的校准范围过窄，W8A16 单样本最大误差为 2.83。用多幅值输入校准后，12 组中的 9 组通过。下一批独立样本暴露了归一化后、乘 gamma 前的量化上界约为 3.57，小数目的元素达到该上界。 [ONNX ReduceSum 定义](https://onnx.ai/onnx/operators/onnx__ReduceSum.html) · [首轮分解结果](../../runs/qwen3-tts-0.6b/greedy-grouped/qairt/norm-reduce-sum-device-results.json)
 
 保留 AIMET 编码的零点，分别将输入、平方和归一化激活的 scale 乘以 1.25、1.5625、1.5。命令 `.venv/bin/python -m scripts.probe_qwen_cp_rmsnorm --guard-encodings <W8A16.encodings>` 生成该配置。DLC 查看器显示 `ReduceSum` 等路径使用 `uFxp_16` 张量。SM6650 对最新独立的 12 组合成输入全部通过 `atol=0.03`、`rtol=0.03`，最大绝对误差为 **0.01013**。这是针对首层输入 RMSNorm 的结果，整图量化还需校准其他 norm 的各自范围并逐码核对。 [FP32 探针](../../runs/qwen3-tts-0.6b/greedy-rope/rmsnorm/fp32.json) · [DLC 类型检查](../../runs/qwen3-tts-0.6b/greedy-rope/rmsnorm/reduce-sum-guarded-tails.dlc-info.log) · [最新真机数值](../../runs/qwen3-tts-0.6b/greedy-rope/rmsnorm/reduce-sum-guarded-tails.numeric.json)
+
+## 完整首步已执行，端上精度待验收
+
+本轮覆盖 residual codebook 1 的完整五层 CP、两 token prefill 和 LM head。第一版保留固定 RoPE 并替换全部 21 个 RMSNorm 降低式。SM6650 越过 RMSNorm，随后在 `self_attn/Expand_eltwise` 的 FP16 校验处拒绝。GQA 的两倍 K/V 复制改为沿重复轴拼接，固定无 padding 的 prefill 移除 Softmax 的 NaN 守卫后，整个首步 W8A16 DLC 在 SM6650 执行并返回 logits、code 和 KV。 [首个新拒绝点](../../runs/qwen3-tts-0.6b/htp-single-step/step-w8a16-tails.qnn-logcat.log)
+
+用相同版本的真实 Talker ONNX 执行确定性合成 codec prompt，取实际最后一位置的 hidden state，再拼接 Talker 选出的 codebook 0 embedding。27 个校准和 12 个留出前缀使用不同随机种子。这个输入覆盖模型真实计算产生的激活，尚未覆盖自然文本与音频的端到端 TTS。 [Talker 权重与输入来源](../../runs/qwen3-tts-0.6b/talker-prefixes/source.json)
+
+| 首步方案 | 输入来源 | FP32 逐码对照 | SM6650 W8A16 逐码对照 |
+| --- | --- | ---: | ---: |
+| 固定 GQA，保留因果掩码 | 直接合成前缀 | 12/12 | 5/12 |
+| 固定 GQA，保留因果掩码 | Talker 生成前缀 | 12/12 | 0/12 |
+| 固定 GQA，显式两 token 因果行 | 同一批 Talker 前缀 | 12/12 | 0/12 |
+
+保留 `−∞` 掩码时，首层 Softmax 前张量的 W8A16 scale 约为 `5.14×10³³`。显式因果行令第一个 query 的权重固定为 `[1,0]`，第二个 query 对两个 key 正常做 Softmax。该改写在 FP32 保持 logits、code 和最终 KV 逐项一致。真机留出样本的第三层 K/V 平均绝对误差分别从 0.3817/0.1391 降到 0.1750/0.0761，最后两层仍出现近零输出，设备每次都选出 code 0。 [原掩码端上数值](../../runs/qwen3-tts-0.6b/htp-single-step-attention-custom/step-w8a16-tails-ivs0elpr/numeric.json) · [显式因果行端上数值](../../runs/qwen3-tts-0.6b/htp-single-step-finite-custom/step-w8a16-tails-_a7xcip5/numeric.json)
+
+在显式因果行的 FP32 对照中，第三层残差的两个 token 峰值绝对幅度分别为 **8713.14** 和 **3.74**。后续 RMSNorm 的共享 `ReduceSum` 量化步长约为 3734。这些证据指向下一项试验，拆开两行残差和 RMSNorm 的校准范围，核对深层 KV 与最终 code。两版都保存了 Basic 采集原件。由于 greedy 门槛未通过，本轮未进行延迟 A/B，也未将首步接回五步组。 [逐层 FP32 范围](../../runs/qwen3-tts-0.6b/htp-single-step-finite-custom/fp32-residual-ranges.json)
+
+重生成前缀和候选导出。
+
+```bash
+.venv/bin/python -m scripts.sample_qwen_talker_prefixes --mirror
+prefixes=runs/qwen3-tts-0.6b/talker-prefixes
+.venv/bin/python -m scripts.validate_qwen_cp_step --mirror --integer-attention --finite-softmax \
+  --calibration-prefixes "$prefixes/calibration.npy" --prefixes "$prefixes/holdouts.npy"
+```
+
+在独立 AIMET ONNX 环境用产出的 `calibration.npy` 计算 W8A16 编码。设备的原始输入键为 `prefix_embeds`。用 `scripts.validate_qwen_cp_step --guard-encodings <encodings>` 扩展 norm 的激活边界，使用同版本 QAIRT 转换，再用 `scripts.run_qwen_cp_step_android --sdk <SDK> --dlc <DLC> --work <目录>` 比较逐码结果。设备目录记录额外的 logits argmax 和逐层 KV 误差。
