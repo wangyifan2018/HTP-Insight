@@ -11,7 +11,7 @@
 | P1 | Claude Code 本机项目 MCP 仍待批准 | 在 Claude Code 开启项目服务器后，从同一实际会话调用 `analyze_model_performance` 与 `generate_experiment_plan`，核对 Profile ID 与原始证据链接。当前已用独立 MCP SDK 客户端验证协议与返回。 |
 | P2 | 更多模型结构和硬件覆盖 | 其他模型导出结构需要实测。时间线已动态发现运行时通道，并用 Fixture 验证多个 HMX/HLX 和不同 Core。下一步需要真实 HLX、多引擎设备以及跨核心 Trace 和时钟证据。 [通道复采](experiments/htp-parallelism.md) |
 | P3 | Tiny Attention rank-3 性能收益待证实 | 真机 A/B 已执行并通过数值验证，延迟变化低于 A/A 波动。稳定控制运行条件后可复验。 [真机结果](experiments/claude-code-attention-layout.md) |
-| P3 | Qwen3-TTS Code Predictor 的 SM6650 整图执行 | 整图仍受 FP16 RMSNorm 限制。第一层 MLP 已取得 Basic 和 Optrace，三种量化配方未过留出数值门槛。下一次先解决这两项验收。 [模型实测](experiments/qwen3-tts-code-predictor.md) |
+| P3 | Qwen3-TTS Code Predictor 的进一步优化 | SM6650 已建立 15 次单步 CP 真机基线。KV 查表通过自然文本首帧逐码验收，CP wall p50 下降 33.9%。SHA 图优化仍待通过逐码和性能门槛。 [单步接力与 SHA 实测](experiments/qwen3-tts-cp-htp.md) |
 | P4 | 专用 Linux 与 SSH 采集 | 当前缺少可用的授权远程目标和对应硬件。Linux ARM64 转换已使用，QAIRT 的可用导出能在现有 Core 导入。 |
 
 诊断现阶段能展示归因链、资源事件和可证伪假设。通用 HTP 微架构根因推断需要更多实测覆盖、明确的硬件计数和跨实验验证。[HTP 真机证据](experiments/android-tiny-htp-ab.md)
