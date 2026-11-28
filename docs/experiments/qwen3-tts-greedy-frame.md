@@ -206,3 +206,19 @@ prefixes=runs/qwen3-tts-0.6b/talker-prefixes
 **门槛与后续。** greedy 仍未通过（6/12）；这 12 个留出样本的最小 top-1/top-2 间隔是 **0.0178**，要全部复现需要 logits 误差约 0.005 量级。把权重升到 16 位不会改变结果；继续改编码只能换来零点几个 code，且会牺牲校准外样本的余量。要达到逐码一致，需要换数值方案（例如对 RMSNorm 和注意力分数单独用更高精度、或按 head 分组归一化），或者按线上采样规则做回放验收。因为 gate 未过，本轮没有做 15 次 vs 3 次宿主提交的延迟 A/B，也没有把首步接回三组五步。
 
 工件：`runs/qwen3-tts-0.6b/htp-single-step-split-input-custom/`（编码审计、三份 CPU 复算、三轮真机探针与 `fp32-taps-*.npz`）、`runs/qwen3-tts-0.6b/htp-single-step-chunked-custom/`（改写后的 FP32 报告、AIMET 校准、DLC、真机 `numeric.json`）。12 个留出前缀仍来自真实 Talker ONNX 对确定性合成 codec prompt 的 forward，自然文本、参考音频和完整 TTS 尚未验收。
+
+## 剩余误差归因：token0 流
+
+同一份 tails 编码在 CPU Q/DQ 上做逐组反事实（`--disable-quant <regex>` 把匹配的激活量化器留在 FP32，其余不变）：
+
+| 关掉的量化组 | greedy code | logits 平均绝对误差 |
+| --- | ---: | ---: |
+| 注意力分数 / Softmax（20 个量化器） | 7/12 | 0.434 |
+| token0 的 norm 链 | 9/12 | — |
+| token0 的残差 `Add`/`Add_1` | 7/12 | — |
+| token0 的 MLP | 6/12 | — |
+| **整个 token0 流（151 个量化器）** | **12/12** | 0.200 |
+
+注意力路径几乎不影响结果，权重也不是瓶颈；token0（第 2–4 层）的残差幅值分布是 p50 4.6、p99 34、p99.9 563、max 14010，逐张量 16 位编码的步长因此是 0.43，典型元素只剩约 10 个量化级。范围被极少数离群元素撑开，这是 16 位 per-tensor 量化的结构性限制，不是某个算子实现的问题。
+
+TF-enhanced 校准范围（`--quant-scheme tf_enhanced`）在同一批样本上只有 2/12，比 min-max 更差，不采用。把 token0 流（161 个激活）换成 float16 复算是 **11/12**、logits 0.183、K 0.019、V 0.011，数值上已经够用；但 AIMET 的 2.0.0 编码文件不写 float16 行（本次导出仍是 663 条 uint16 + 36 条 int8），混合精度 DLC 需要另找编码表达方式，这是下一步要先验证的转换问题。

@@ -91,13 +91,21 @@ def main():
     cli.add_argument("--limit", type=int)
     cli.add_argument("--fp32-weights", action="store_true",
                      help="Disable weight quantization to separate weight from activation error")
+    cli.add_argument("--disable-quant", default="", help="Regex of activation quantizers to leave in FP32")
+    cli.add_argument("--quant-scheme", choices=("min_max", "tf_enhanced"), default="min_max",
+                     help="AIMET calibration range heuristic")
+    cli.add_argument("--fp16-quant", default="", help="Regex of activation quantizers to keep in float16")
     args = cli.parse_args()
     if args.model is None:
         args.model = Path(json.loads((args.work / "fp32.json").read_bytes())["model"])
     if bool(args.encodings) == bool(args.calibrate):
         cli.error("Pass exactly one of --encodings or --calibrate")
 
+    from aimet_onnx.common.defs import QuantScheme
     from aimet_onnx.quantsim import QuantizationSimModel, load_encodings_to_sim
+
+    scheme = {"min_max": QuantScheme.min_max,
+              "tf_enhanced": QuantScheme.post_training_tf_enhanced}[args.quant_scheme]
 
     report = json.loads((args.work / "fp32.json").read_bytes())
     split = bool(report.get("split_prefix_input"))
@@ -111,7 +119,16 @@ def main():
     feeds = read_feeds(args.work, holdouts, masks, split)
 
     sim = QuantizationSimModel(onnx.load(args.model, load_external_data=True), dummy_input=inputs,
-                               param_type="int8", activation_type="int16")
+                               param_type="int8", activation_type="int16", quant_scheme=scheme)
+    if args.fp16_quant:
+        import re
+        pattern = re.compile(args.fp16_quant)
+        names = [name for name in sim.activation_names if pattern.search(name)]
+        if not names:
+            raise SystemExit("--fp16-quant matched no activation quantizer")
+        sim.set_tensor_precision(names, "float16")
+        print(f"float16 activations: {len(names)}")
+
     mismatches, dropped = [], 0
     if args.encodings:
         # The exported schema also lists tensors the simulator never quantizes
@@ -134,6 +151,16 @@ def main():
     if args.fp32_weights:
         for name in sim.param_names:
             sim.qc_quantize_op_dict[name].enabled = False
+    disabled = 0
+    if args.disable_quant:
+        import re
+        pattern = re.compile(args.disable_quant)
+        for name in sim.activation_names:
+            if pattern.search(name):
+                sim.qc_quantize_op_dict[name].enabled = False
+                disabled += 1
+        if not disabled:
+            raise SystemExit("--disable-quant matched no activation quantizer")
     qdq = sim.to_onnx_qdq()
     layers = [int(value) for value in args.layers.split(",") if value != ""]
     tap_names = resolve(qdq, [*OUTPUTS, *tap_tensors(layers)] if layers else OUTPUTS)
@@ -177,6 +204,7 @@ def main():
         "platform": "AIMET Q/DQ CPU", "model": str(args.model), "encodings": str(args.encodings or "calibrated"),
         "case_count": len(cases), "matched_codes": sum(case["code"] == case["reference_code"] for case in cases),
         "setting_mismatches": len(mismatches), "unquantized_rows_dropped": dropped,
+        "disabled_quantizers": disabled,
         "layers_tapped": layers, "cases": cases,
     }
     (args.output / "numeric.json").write_text(json.dumps(document, indent=2))
