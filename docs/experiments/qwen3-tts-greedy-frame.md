@@ -162,7 +162,7 @@ prefixes=runs/qwen3-tts-0.6b/talker-prefixes
   --report runs/qwen3-tts-0.6b/htp-single-step-split-input-custom/encoding-audit.json
 ```
 
-**转换可复现。** 用 QAIRT 2.50.40 的 arm64 容器和同一 encodings 重新转换 `cp_step01_split_input.onnx`，再用 `qairt-dlc-info` 导出最终张量编码：636 个标量张量的 scale 与 offset 和输入文件逐项一致（0 处偏差），DLC 字节数也与原件相同。容器里的 `qairt-converter`、`qairt-dlc-info` 需要 `PYTHONPATH=/opt/qairt/lib/python`、`QNN_SDK_ROOT` 和 venv 的 Python。
+**转换可复现。** 用 QAIRT 2.50.40 的 arm64 容器和同一批编码重新转换 `cp_step01_split_input.onnx`，再用 `qairt-dlc-info` 导出每个张量最终的 scale/offset。以整组别名统一放大后的文件重转时，636 个标量张量与输入逐项一致（0 处偏差），DLC 字节数也与原件相同；原 DLC 相对 tails 只有这 30 个 1.25 倍的行，因此原 DLC 的最终编码等于 aligned 文件。容器里的 `qairt-converter`、`qairt-dlc-info` 需要 `PYTHONPATH=/opt/qairt/lib/python`、`QNN_SDK_ROOT` 和 venv 的 Python。
 
 **编码文件与 DLC 的唯一系统性差异。** AIMET 文件有 799 条编码，DLC 只保留 709 个张量：163 条被折叠（Cast 64、Constant 21、MatMul 15、Softmax 5、Reshape 5，其余为 LM head、RoPE 常量和图输出）。offset 全部等于 `−zero_point`（无零点时为 0）。scale 只有两种比例：606 个 1.0，30 个 1.25。这 30 个是每层的残差 `Add`/`Add_1` 与 `self_attn/Reshape`（Q/K 投影后的视图），它们和后续 RMSNorm 的 `Cast` 输入在 AIMET 中是同一组别名。上轮的 guard 只放大了 `Cast_output_0` 行，而转换器把 Cast 当作“转换时解释”，存活张量继承了放大 1.25 倍的那一行；AIMET Q/DQ 里这个 Cast 量化器是禁用的，于是仍用残差自己的范围。把整组别名统一放大（`--align`）后两条路径一致，CPU 复算 5/12；统一取校准范围（`--strategy min`）为 6/12。因此这不是端上偏差的主因，但任何用 CPU Q/DQ 当端上 oracle 的结论都要先做这一步对齐。审计脚本同时覆盖 offset、别名组和被折叠张量，`tests/test_qwen_cp_encodings.py` 固定了这三条规则。
 
@@ -182,3 +182,27 @@ prefixes=runs/qwen3-tts-0.6b/talker-prefixes
 **首次明显偏离在 RMSNorm 内部的 ReduceSum。** 继续取该层 norm 内部的 6 个张量：设备上的 `Pow` 输出与 FP32 一致（比值 1.0002），但 `norm_sum`（1024 项 uFxp_16 `ReduceSum`）只有精确和的 **0.70–0.80**（12 个样本 0.731、0.742、0.754、0.738、0.675、0.800…），`sqrt` 因此偏大约 17%，`Div` 输出被推到该张量的编码上界（12.1344，正好等于编码 max）。同一缺陷出现在第 1 层 `input_layernorm`（0.704、0.743）；唯一精确的是输入直接来自图输入的第 0 层 `input_layernorm`（平方和比值 1.00008，输出误差 1.2×10⁻⁴）。三处 RMSNorm 的算子序列、dtype 和编码步长完全相同，差别只在归约项数/来源，所以定位到算子而不是编码表。
 
 **假设（未单独验证）：** 16 位归约的累加精度随项数下降，1024 项累加时有效 LSB 约为输出编码步长的 32 倍，绝对和越大损失越明显。这个损失无法通过改编码修复——把 `norm_sum` 的 scale 调小会直接截断——只能改图的归约结构。
+
+## 分块归约把端上误差拉回 CPU 模拟水平
+
+`scripts/rewrite_qwen_cp_norm.py` 把 32 个 RMSNorm 的 `ReduceSum` 改成两级：1024 项先变 8×128、128 项先变 8×16，每级归约后求和，并用 `Shape/Slice/Concat` 动态恢复原形状（转换器会折叠成静态常量）。改写是代数等价的。
+
+```bash
+.venv/bin/python -m scripts.rewrite_qwen_cp_norm \
+  --source runs/inbox/qwen3-tts-0.6b/cp_step01_chunked.onnx \
+  --target runs/inbox/qwen3-tts-0.6b/cp_step01_chunked.onnx \
+  --work runs/qwen3-tts-0.6b/htp-single-step-chunked-custom
+```
+
+先用 12 个留出前缀在 FP32 下复验：12/12 code 一致，logits/KV 在 `atol=1e-4` 内。再用同一 27 个校准前缀重新做 W8A16 校准（`scripts/quantize_qwen_cp_step.py --calibrate`），套用同样的 norm guard，转换后在 SM6650 上跑同一批留出样本。三组结果使用相同前缀、mask、权重和 SDK。
+
+| SM6650 W8A16（入口拆分 + 分层 mask） | greedy code | logits 平均绝对误差 | K 平均绝对误差 | V 平均绝对误差 |
+| --- | ---： | ---： | ---： | ---： |
+| 原 1024 项 ReduceSum（基线） | 3/12 | 1.800 | 0.144 | 0.106 |
+| **分块归约（8 块）** | **6/12** | **0.418** | **0.029** | **0.044** |
+
+同一份 tails 编码在同一版图上的 CPU Q/DQ 复算为 7/12、logits 0.436、K 0.033、V 0.044；设备与模拟的差距从 3.3 倍缩到同一量级，只有 1 个 code 不同，逐层 K/V 误差也不再随层数放大（第 0/1 层第二个 token 的 K 为 0.0030/0.0206）。把权重量化关掉、只保留 16 位激活，CPU 复算仍是 7/12（logits 0.414），说明剩下的是 16 位激活本身的噪声，不是 int8 权重。
+
+**门槛与后续。** greedy 仍未通过（6/12）；这 12 个留出样本的最小 top-1/top-2 间隔是 **0.0178**，要全部复现需要 logits 误差约 0.005 量级。把权重升到 16 位不会改变结果；继续改编码只能换来零点几个 code，且会牺牲校准外样本的余量。要达到逐码一致，需要换数值方案（例如对 RMSNorm 和注意力分数单独用更高精度、或按 head 分组归一化），或者按线上采样规则做回放验收。因为 gate 未过，本轮没有做 15 次 vs 3 次宿主提交的延迟 A/B，也没有把首步接回三组五步。
+
+工件：`runs/qwen3-tts-0.6b/htp-single-step-split-input-custom/`（编码审计、三份 CPU 复算、三轮真机探针与 `fp32-taps-*.npz`）、`runs/qwen3-tts-0.6b/htp-single-step-chunked-custom/`（改写后的 FP32 报告、AIMET 校准、DLC、真机 `numeric.json`）。12 个留出前缀仍来自真实 Talker ONNX 对确定性合成 codec prompt 的 forward，自然文本、参考音频和完整 TTS 尚未验收。
