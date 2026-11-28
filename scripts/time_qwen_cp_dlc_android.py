@@ -17,7 +17,7 @@ def parse_profile(path):
     rows = [{key.strip(): value for key, value in row.items()} for row in csv.DictReader(lines[header:])]
     totals, backend = [], {}
     for row in rows:
-        if row.get("Message") != "EXECUTE":
+        if row.get("Message") != "EXECUTE" or row.get("Unit of Measurement") != "US":
             continue
         value = int(row["Time"])
         if row.get("Timing Source") == "NETRUN" and row.get("Event Level") == "ROOT":
@@ -31,7 +31,7 @@ def summarise(samples):
     ordered = sorted(samples)
     return {"count": len(ordered), "min_us": ordered[0], "p50_us": ordered[len(ordered) // 2],
             "p95_us": ordered[min(len(ordered) - 1, int(len(ordered) * 0.95))], "max_us": ordered[-1],
-            "samples_us": ordered}
+            "samples_us": samples}
 
 
 def read_outputs(folder, names, shapes):
