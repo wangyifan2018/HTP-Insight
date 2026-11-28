@@ -59,3 +59,18 @@ SM6650 设备日志显示 `createGraphsFromIrGraph failed` 和 `Graph Prepare fa
 QAIRT 2.50.40 成功转换三个 FP32 DLC，约为 373、381、381 MiB。只将首组 FP32 DLC 上机做图准备预检。SM6650 在 `prefill//model/rotary_emb/MatMul` 拒绝 FP16，尚无端上延迟。另从原图单独提取第一层输入 RMSNorm，使用独立校准输入生成 AIMET W8A8、W8A16 和对称 W16A16 编码，再将对称编码等价重映射成 `int16`、零点 0。所有探针都完成转换，设备日志显示融合后的 RMSNorm 仍走到 FP16 校验。 [首组设备日志](../../runs/qwen3-tts-0.6b/greedy-grouped/qairt/steps-01_05.fp32.qnn-logcat.log) · [RMSNorm W8A8](../../runs/qwen3-tts-0.6b/greedy-grouped/qairt/norm-w8a8.qnn-logcat.log) · [RMSNorm W8A16](../../runs/qwen3-tts-0.6b/greedy-grouped/qairt/norm-w8a16.qnn-logcat.log) · [RMSNorm int16](../../runs/qwen3-tts-0.6b/greedy-grouped/qairt/norm-int16.qnn-logcat.log)
 
 当前两项可分别验证的改动是将固定序列位置的 RoPE 常量化，以及让 RMSNorm 通过整数路径执行。先用最小图和单步 CP 确定量化与 code 验收，再烧录完整三组。这样能在相同后端上测到 15→3 次提交和 KV 交接的净收益。
+
+## 固定位置 RoPE 和整数 RMSNorm 复验
+
+```bash
+.venv/bin/python -m scripts.fuse_qwen3_tts_cp --mirror --layouts grouped grouped-rope --cases 12 --repeats 20
+.venv/bin/python -m scripts.probe_qwen_cp_rmsnorm
+```
+
+新导出从原模型截取 RoPE 子图，按固定 batch、输入 token 数和 cache 长度用 ORT 生成每一步的 sin/cos initializer。Q、K 旋转及注意力其余部分维持原图。12 个合成 Talker 前缀产生 **180/180** 个一致的 greedy code，每步 logits 和最终 K/V 最大绝对误差均为 **0**。同轮 Mac ORT 的分组基线 p50/p95 为 438.00/455.21 ms，RoPE 常量版为 439.92/494.13 ms，每侧 20 帧。本轮无 CPU 加速，改动用于移除 QAIRT 运行时的 RoPE 生成子图。 [逐帧结果](../../runs/qwen3-tts-0.6b/greedy-rope/results.json)
+
+首组常量版通过 QAIRT 2.50.40 转换。SM6650 的首个拒绝点从 `rotary_emb/MatMul` 移到第一层输入 `rms_norm` 的 FP16 校验，首组仍停在 Graph Prepare。 [转换日志](../../runs/qwen3-tts-0.6b/greedy-rope/qairt/steps-01_05-rope.convert.log) · [真机原始日志](../../runs/qwen3-tts-0.6b/greedy-rope/qairt/steps-01_05-rope.fp32.qnn-logcat.log)
+
+RMSNorm 最小图将最后一维的 `ReduceMean` 改为 `ReduceSum × (1/1024)`。这样 QAIRT 保留了基础算子路径，W8A8 和 W8A16 DLC 均能在 SM6650 执行。FP32 最小图与原算子输出逐元素一致。初次量化的校准范围过窄，W8A16 单样本最大误差为 2.83。用多幅值输入校准后，12 组中的 9 组通过。下一批独立样本暴露了归一化后、乘 gamma 前的量化上界约为 3.57，小数目的元素达到该上界。 [ONNX ReduceSum 定义](https://onnx.ai/onnx/operators/onnx__ReduceSum.html) · [首轮分解结果](../../runs/qwen3-tts-0.6b/greedy-grouped/qairt/norm-reduce-sum-device-results.json)
+
+保留 AIMET 编码的零点，分别将输入、平方和归一化激活的 scale 乘以 1.25、1.5625、1.5。命令 `.venv/bin/python -m scripts.probe_qwen_cp_rmsnorm --guard-encodings <W8A16.encodings>` 生成该配置。DLC 查看器显示 `ReduceSum` 等路径使用 `uFxp_16` 张量。SM6650 对最新独立的 12 组合成输入全部通过 `atol=0.03`、`rtol=0.03`，最大绝对误差为 **0.01013**。这是针对首层输入 RMSNorm 的结果，整图量化还需校准其他 norm 的各自范围并逐码核对。 [FP32 探针](../../runs/qwen3-tts-0.6b/greedy-rope/rmsnorm/fp32.json) · [DLC 类型检查](../../runs/qwen3-tts-0.6b/greedy-rope/rmsnorm/reduce-sum-guarded-tails.dlc-info.log) · [最新真机数值](../../runs/qwen3-tts-0.6b/greedy-rope/rmsnorm/reduce-sum-guarded-tails.numeric.json)

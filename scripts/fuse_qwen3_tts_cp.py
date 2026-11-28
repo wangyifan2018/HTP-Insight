@@ -3,6 +3,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import time
 
 import numpy as np
@@ -34,6 +35,8 @@ EMBEDDING_HASHES = (
 )
 EMBEDDING_FILES = {f"embeddings/cp_codec_embedding_{i}.npy": sha for i, sha in enumerate(EMBEDDING_HASHES)}
 OUTPUTS = ["codes", "frame_logits", "final_keys", "final_values"]
+ROTARY = "/model/rotary_emb/"
+ROTARY_OUTPUTS = (ROTARY + "Cast_4_output_0", ROTARY + "Cast_5_output_0")
 
 
 def init(name, value, dtype=np.int64):
@@ -72,9 +75,11 @@ def step_model(source):
     return body[:first] + body[first + 9:], list(graph.initializer)
 
 
-def emit_step(body, weights, scope, embeds, keys, values, head):
+def emit_step(body, weights, scope, embeds, keys, values, head, rotary=None):
     shared = {weight.name: weight.name for weight in weights}
     shared.update(inputs_embeds=embeds, past_keys=keys, past_values=values, selected_head=head)
+    if rotary is not None:
+        shared.update(zip(ROTARY_OUTPUTS, (tensor.name for tensor in rotary)))
     nodes = []
     for original in body:
         node = onnx.NodeProto()
@@ -111,10 +116,43 @@ def fixed_heads(packed_head, steps):
                      int(head_data["offset"]) + step * size, size) for step in steps]
 
 
-def build_static(source: Path, first: int, stop: int) -> Path:
+def fixed_rotary_tables(source):
+    body, weights = step_model(source)
+    producers = {name: node for node in body for name in node.output}
+    needed = set()
+    pending = list(ROTARY_OUTPUTS)
+    while pending:
+        name = pending.pop()
+        if name not in needed:
+            needed.add(name)
+            if name in producers:
+                pending.extend(inp for inp in producers[name].input if inp)
+    constants = [weight for weight in weights if weight.name in needed]
+    roots = needed.difference(producers, (tensor.name for tensor in constants))
+    if roots != {"inputs_embeds", "past_keys"} or constants:
+        raise ValueError("Unexpected dependencies in the pinned RoPE subgraph")
+    graph = h.make_graph([node for node in body if needed.intersection(node.output)], "FixedCodebookRoPE", [
+        value("inputs_embeds", T.FLOAT, [1, None, WIDTH]), value("past_keys", T.FLOAT, CACHE),
+    ], [value(name, T.FLOAT, [1, None, 128]) for name in ROTARY_OUTPUTS])
+    tables = []
+    with TemporaryDirectory() as temp:
+        path = save_graph(graph, Path(temp) / "rotary.onnx")
+        session = make_session(path)
+        for step in range(STEPS):
+            cache_len, tokens = (0, 2) if step == 0 else (step + 1, 1)
+            feed = {"inputs_embeds": np.zeros([1, tokens, WIDTH], np.float32),
+                    "past_keys": np.zeros(cache_shape(cache_len), np.float32)}
+            tables.append([numpy_helper.from_array(array, f"rope_{step}_{index}")
+                           for index, array in enumerate(session.run(list(ROTARY_OUTPUTS), feed))])
+    return tables
+
+
+def build_static(source: Path, first: int, stop: int, *, rotary=None) -> Path:
     if not 0 <= first < stop <= STEPS:
         raise ValueError("Invalid residual codebook interval")
     body, weights = step_model(source)
+    if rotary is not None:
+        body = [node for node in body if not node.name.startswith(ROTARY) and "onnx::Expand_145" not in node.output]
     packed_head = next(weight for weight in weights if weight.name == "lm_head_weights")
     weights.remove(packed_head)
     constants = [init("last_token", -1), init("axis0", [0]), init("axis1", [1])]
@@ -141,7 +179,12 @@ def build_static(source: Path, first: int, stop: int) -> Path:
             embeds = scope + "embed"
             nodes.extend([op("Gather", [table.name, code], scope + "row"),
                           op("Unsqueeze", [scope + "row", "axis1"], embeds)])
-        stage, (keys, values, logits, code) = emit_step(body, weights, scope, embeds, keys, values, f"head_{step}")
+        rotary_inputs = rotary[step] if rotary is not None else None
+        if rotary_inputs:
+            constants.extend(rotary_inputs)
+        stage, (keys, values, logits, code) = emit_step(
+            body, weights, scope, embeds, keys, values, f"head_{step}", rotary_inputs,
+        )
         nodes.extend(stage)
         code_rows.append(scope + "scan_code")
         logits_rows.append(scope + "scan_logits")
@@ -154,6 +197,8 @@ def build_static(source: Path, first: int, stop: int) -> Path:
         value("final_keys", T.FLOAT, cache_shape(stop + 1)), value("final_values", T.FLOAT, cache_shape(stop + 1)),
     ], initializer=constants + fixed_heads(packed_head, range(first, stop)) + weights)
     name = "cp_greedy_unrolled" if (first, stop) == (0, STEPS) else f"cp_greedy_steps_{first + 1:02d}_{stop:02d}"
+    if rotary is not None:
+        name += "_rope"
     return save_graph(graph, source.with_name(name + ".onnx"))
 
 
@@ -248,7 +293,7 @@ def open_variant(variant, paths, embeddings):
     sessions = [make_session(path, low_memory=True) for path in paths]
     if variant == "host":
         return lambda prefix: host_frame(sessions[0], prefix, embeddings)
-    if variant == "grouped":
+    if len(sessions) > 1:
         return lambda prefix: (grouped_frame(sessions, prefix), None)
     return lambda prefix: (sessions[0].run(OUTPUTS, {"prefix_embeds": prefix}), None)
 
@@ -273,7 +318,8 @@ def main():
     cli.add_argument("--prefixes", type=Path, help="FP32 Talker hidden/codec-0 prefixes in a [N,1,2,1024] .npy")
     cli.add_argument("--cases", type=int, default=12)
     cli.add_argument("--repeats", type=int, default=20)
-    cli.add_argument("--layouts", nargs="+", choices=("loop", "unrolled", "grouped"), default=("loop", "unrolled"))
+    cli.add_argument("--layouts", nargs="+", choices=("loop", "unrolled", "grouped", "grouped-rope"),
+                     default=("loop", "unrolled"))
     args = cli.parse_args()
     if not (2 <= args.cases <= 128 and 2 <= args.repeats <= 200):
         cli.error("Expected 2–128 validation cases and 2–200 timing repeats")
@@ -295,7 +341,8 @@ def main():
         elif layout == "unrolled":
             models[layout] = [build_static(source, 0, STEPS)]
         else:
-            models[layout] = [build_static(source, first, first + GROUP_SIZE)
+            rotary = fixed_rotary_tables(source) if layout == "grouped-rope" else None
+            models[layout] = [build_static(source, first, first + GROUP_SIZE, rotary=rotary)
                               for first in range(0, STEPS, GROUP_SIZE)]
     print("Built", ", ".join(models), flush=True)
     if args.prefixes:
@@ -338,12 +385,12 @@ def main():
             del run
             print(f"Block {block + 1}: {variant}", flush=True)
     print(f"Compared {len(prefixes)} frames × {STEPS} codes", flush=True)
-    experiment = "greedy-grouped" if "grouped" in models else "greedy-frame"
+    experiment = "greedy-rope" if "grouped-rope" in models else "greedy-grouped" if "grouped" in models else "greedy-frame"
     work = core.root / "qwen3-tts-0.6b" / experiment
     work.mkdir(parents=True, exist_ok=True)
     np.save(work / "prefixes.npy", prefixes)
     results = {"source_sha256": FILES, "embedding_sha256": EMBEDDING_FILES,
-               "paths": {name: [str(path) for path in paths] if name == "grouped" else str(paths[0])
+               "paths": {name: [str(path) for path in paths] if len(paths) > 1 else str(paths[0])
                          for name, paths in models.items()},
                "calls_per_frame": {"host": STEPS, **{name: len(paths) for name, paths in models.items()}},
                "input_origin": input_origin,
