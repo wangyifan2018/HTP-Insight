@@ -89,6 +89,9 @@ def main():
     cli.add_argument("--layers", default="", help="Comma separated layer indices to tap")
     cli.add_argument("--output", type=Path, required=True, help="Directory for numeric.json and taps.npz")
     cli.add_argument("--limit", type=int)
+    cli.add_argument("--feeds", type=Path, help="NPZ of named input arrays instead of the prefill contract")
+    cli.add_argument("--calibration-feeds", type=Path, help="Separate NPZ of input arrays for calibration")
+    cli.add_argument("--reference", type=Path, help="NPZ of FP32 outputs to compare against")
     cli.add_argument("--fp32-weights", action="store_true",
                      help="Disable weight quantization to separate weight from activation error")
     cli.add_argument("--disable-quant", default="", help="Regex of activation quantizers to leave in FP32")
@@ -107,16 +110,24 @@ def main():
     scheme = {"min_max": QuantScheme.min_max,
               "tf_enhanced": QuantScheme.post_training_tf_enhanced}[args.quant_scheme]
 
-    report = json.loads((args.work / "fp32.json").read_bytes())
-    split = bool(report.get("split_prefix_input"))
-    inputs = {f"prefix_token_{token}": (1, 1, 1024) for token in range(2)} if split else \
-        {"prefix_embeds": (1, 2, 1024)}
-    masks = masks_from(args.work)
-    inputs.update({name: tuple(mask.shape) for name, mask in masks.items()})
-    holdouts = np.load(args.work / "holdouts.npy", allow_pickle=False)
-    if args.limit:
-        holdouts = holdouts[:args.limit]
-    feeds = read_feeds(args.work, holdouts, masks, split)
+    if args.feeds:
+        data = np.load(args.feeds, allow_pickle=False)
+        feeds = [{name: data[name][index] for name in data.files} for index in range(len(data[data.files[0]]))]
+        if args.limit:
+            feeds = feeds[:args.limit]
+        inputs = {name: tuple(data[name][0].shape) for name in data.files}
+        split, masks = False, {}
+    else:
+        report = json.loads((args.work / "fp32.json").read_bytes())
+        split = bool(report.get("split_prefix_input"))
+        inputs = {f"prefix_token_{token}": (1, 1, 1024) for token in range(2)} if split else \
+            {"prefix_embeds": (1, 2, 1024)}
+        masks = masks_from(args.work)
+        inputs.update({name: tuple(mask.shape) for name, mask in masks.items()})
+        holdouts = np.load(args.work / "holdouts.npy", allow_pickle=False)
+        if args.limit:
+            holdouts = holdouts[:args.limit]
+        feeds = read_feeds(args.work, holdouts, masks, split)
 
     sim = QuantizationSimModel(onnx.load(args.model, load_external_data=True), dummy_input=inputs,
                                param_type="int8", activation_type="int16", quant_scheme=scheme)
@@ -140,8 +151,13 @@ def main():
         document["encodings"] = kept
         mismatches = load_encodings_to_sim(sim, document, strict=False)
     else:
-        calibration = np.load(args.work / "calibration.npy", allow_pickle=False)
-        calibration_feeds = read_feeds(args.work, calibration, masks, split)
+        if args.calibration_feeds or args.feeds:
+            data = np.load(args.calibration_feeds or args.feeds, allow_pickle=False)
+            calibration_feeds = [{name: data[name][index] for name in data.files}
+                                 for index in range(len(data[data.files[0]]))]
+        else:
+            calibration = np.load(args.work / "calibration.npy", allow_pickle=False)
+            calibration_feeds = read_feeds(args.work, calibration, masks, split)
         sim.compute_encodings(lambda session, data: [session.run(None, feed) for feed in data],
                               calibration_feeds)
     if args.save_encodings:
@@ -180,7 +196,7 @@ def main():
     import onnxruntime as ort
     session = ort.InferenceSession(qdq.SerializeToString(), providers=["CPUExecutionProvider"])
     outputs = [tap_names[name] for name in OUTPUTS] + [tap_names[name] for name in taps]
-    reference = np.load(args.work / "reference.npz", allow_pickle=False)
+    reference = np.load(args.reference or (args.work / "reference.npz"), allow_pickle=False)
     cases, collected = [], {}
     for index, feed in enumerate(feeds):
         result = session.run(outputs, feed)

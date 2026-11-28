@@ -6,12 +6,16 @@ import shlex
 from pathlib import Path
 
 from htp_insight.android import AndroidRunner, TEMP_PATH
+import numpy as np
+
 from htp_insight.core import atomic_write, encode
 
 
 def parse_profile(path):
     """Collect NETRUN execute spans and the backend breakdown from profile.csv."""
-    rows = list(csv.DictReader(path.read_text().splitlines()[3:]))
+    lines = path.read_text().splitlines()
+    header = next(index for index, line in enumerate(lines) if line.startswith("Msg Timestamp"))
+    rows = [{key.strip(): value for key, value in row.items()} for row in csv.DictReader(lines[header:])]
     totals, backend = [], {}
     for row in rows:
         if row.get("Message") != "EXECUTE":
@@ -41,6 +45,8 @@ def main():
     parser.add_argument("--input-list", type=Path, help="Repeat this input file for every inference")
     parser.add_argument("--inferences", type=int, default=20)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--outputs", nargs="*", default=[], help="Output tensors to read back and check")
+    parser.add_argument("--expect", type=Path, help="NPZ of expected outputs for the first sample")
     args = parser.parse_args()
     if not 2 <= args.inferences <= 200:
         parser.error("--inferences must be 2..200")
@@ -74,13 +80,30 @@ def main():
                   "--output", "./result/profile.csv"]
         runner.adb(["shell", prefix + shlex.join(viewer)], args.output / "viewer.log")
         runner.adb(["pull", f"{remote}/result/profile.csv", str(args.output / "profile.csv")], args.output / "pull.log")
+        if args.outputs:
+            runner.adb(["pull", f"{remote}/result/.", str(args.output)], args.output / "pull.log")
     finally:
         runner.shell(["rm", "-rf", remote])
+    checked = {}
+    if args.outputs:
+        folder = args.output / "Result_0"
+        expected = np.load(args.expect, allow_pickle=False) if args.expect else None
+        for name in args.outputs:
+            values = np.fromfile(folder / f"{name}.raw", dtype="<f4")
+            entry = {"values": values.tolist() if values.size <= 8 else None, "size": int(values.size)}
+            if expected is not None and name in expected.files:
+                want = np.asarray(expected[name]).reshape((len(expected[name]), -1))[0]
+                entry["expected"] = want.tolist() if values.size <= 8 else None
+                entry["equal"] = bool(values.size == want.size and np.array_equal(values, want.astype(np.float32)))
+                if values.size > 8:
+                    entry["mean_abs"] = float(np.mean(np.abs(values.astype(np.float64) - want)))
+            checked[name] = entry
     totals, backend = parse_profile(args.output / "profile.csv")
     if not totals:
         raise SystemExit("The device log holds no execute spans")
     summary = {"dlc": str(args.dlc), "inferences": args.inferences, "execute": summarise(totals),
-               "backend": {name: summarise(values) for name, values in backend.items()}}
+               "backend": {name: summarise(values) for name, values in backend.items()},
+               **({"outputs": checked} if checked else {})}
     atomic_write(args.output / "timing.json", encode(summary))
     print(f"{args.dlc.name}: {summary['execute']['p50_us']} us p50, {summary['execute']['p95_us']} us p95 "
           f"({args.inferences} inferences)")
