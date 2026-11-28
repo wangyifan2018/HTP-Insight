@@ -1,4 +1,4 @@
-"""Build and benchmark single-call greedy Qwen3-TTS Code Predictor graphs."""
+"""Build and benchmark greedy Qwen3-TTS Code Predictor frame graphs."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -14,6 +14,7 @@ from htp_insight.profiles import make_session, output_error
 from scripts.profile_qwen3_tts import FILES, fetch
 
 STEPS, VOCAB, WIDTH = 15, 2048, 1024
+GROUP_SIZE = 5
 CACHE = [5, 1, 8, None, 128]
 EMBEDDING_HASHES = (
     "2cf4b5d6f6fca977657bc82634eea275cd072036a6a16484febd41b5445abff1",
@@ -90,91 +91,126 @@ def emit_step(body, weights, scope, embeds, keys, values, head):
     return nodes, (scope + "present_keys", scope + "present_values", logits, code)
 
 
-def build(source: Path, embeddings: np.ndarray, layout: str) -> Path:
+def cache_shape(length):
+    return [5, 1, 8, length, 128]
+
+
+def save_graph(graph, target):
+    model = h.make_model(graph, opset_imports=[h.make_opsetid("", 17)])
+    atomic_write(target, model.SerializeToString())
+    onnx.checker.check_model(str(target))
+    return target
+
+
+def fixed_heads(packed_head, steps):
+    head_data = {row.key: row.value for row in packed_head.external_data}
+    size = VOCAB * WIDTH * 4
+    if list(packed_head.dims) != [STEPS, VOCAB, WIDTH] or int(head_data["length"]) != STEPS * size:
+        raise ValueError("Unexpected LM head weights")
+    return [external(f"head_{step}", [VOCAB, WIDTH], head_data["location"],
+                     int(head_data["offset"]) + step * size, size) for step in steps]
+
+
+def build_static(source: Path, first: int, stop: int) -> Path:
+    if not 0 <= first < stop <= STEPS:
+        raise ValueError("Invalid residual codebook interval")
     body, weights = step_model(source)
     packed_head = next(weight for weight in weights if weight.name == "lm_head_weights")
-    head_data = {row.key: row.value for row in packed_head.external_data}
-    head_size = VOCAB * WIDTH * 4
-    if list(packed_head.dims) != [STEPS, VOCAB, WIDTH] or int(head_data["length"]) != STEPS * head_size:
-        raise ValueError("Unexpected LM head weights")
-    # Both graphs reuse the original external file. Each static head references
-    # its own contiguous byte range, while transformer initializers are shared.
-    fixed_heads = [external(f"head_{i}", [VOCAB, WIDTH], head_data["location"],
-                            int(head_data["offset"]) + i * head_size, head_size)
-                   for i in range(STEPS if layout == "unrolled" else 1)]
+    weights.remove(packed_head)
+    constants = [init("last_token", -1), init("axis0", [0]), init("axis1", [1])]
+    if first == 0:
+        inputs = [value("prefix_embeds", T.FLOAT, [1, 2, WIDTH])]
+        constants.append(init("empty_cache", np.empty(cache_shape(0), dtype=np.float32), np.float32))
+        keys = values = "empty_cache"
+        code = None
+    else:
+        inputs = [value("previous_code", T.INT64, [1]),
+                  value("past_keys", T.FLOAT, cache_shape(first + 1)),
+                  value("past_values", T.FLOAT, cache_shape(first + 1))]
+        code, keys, values = "previous_code", "past_keys", "past_values"
+    nodes, code_rows, logits_rows = [], [], []
+    for step in range(first, stop):
+        scope = "prefill/" if step == 0 else f"decode{step}/"
+        if step == 0:
+            embeds = "prefix_embeds"
+        else:
+            size = VOCAB * WIDTH * 4
+            table = external(f"embed_{step - 1}", [VOCAB, WIDTH], "cp_greedy_embeddings.data",
+                             (step - 1) * size, size)
+            constants.append(table)
+            embeds = scope + "embed"
+            nodes.extend([op("Gather", [table.name, code], scope + "row"),
+                          op("Unsqueeze", [scope + "row", "axis1"], embeds)])
+        stage, (keys, values, logits, code) = emit_step(body, weights, scope, embeds, keys, values, f"head_{step}")
+        nodes.extend(stage)
+        code_rows.append(scope + "scan_code")
+        logits_rows.append(scope + "scan_logits")
+        nodes.extend([op("Unsqueeze", [logits, "axis0"], logits_rows[-1]),
+                      op("Unsqueeze", [code, "axis0"], code_rows[-1])])
+    nodes.extend(frame_outputs(code_rows, logits_rows, keys, values))
+    count = stop - first
+    graph = h.make_graph(nodes, "Qwen3TTSGreedyStatic", inputs, [
+        value("codes", T.INT64, [1, count]), value("frame_logits", T.FLOAT, [count, 1, VOCAB]),
+        value("final_keys", T.FLOAT, cache_shape(stop + 1)), value("final_values", T.FLOAT, cache_shape(stop + 1)),
+    ], initializer=constants + fixed_heads(packed_head, range(first, stop)) + weights)
+    name = "cp_greedy_unrolled" if (first, stop) == (0, STEPS) else f"cp_greedy_steps_{first + 1:02d}_{stop:02d}"
+    return save_graph(graph, source.with_name(name + ".onnx"))
+
+
+def frame_outputs(code_rows, logits_rows, keys, values):
+    return [op("Concat", code_rows, "time_major_codes", axis=0),
+            op("Transpose", ["time_major_codes"], "codes", perm=[1, 0]),
+            op("Concat", logits_rows, "frame_logits", axis=0),
+            op("Identity", [keys], "final_keys"), op("Identity", [values], "final_values")]
+
+
+def build_loop(source: Path, embeddings: np.ndarray) -> Path:
+    body, weights = step_model(source)
+    packed_head = next(weight for weight in weights if weight.name == "lm_head_weights")
     empty = np.empty([5, 1, 8, 0, 128], dtype=np.float32)
     constants = [init("empty_cache", empty, np.float32), init("last_token", -1),
                  init("axis0", [0]), init("axis1", [1])]
-    embed_data = source.with_name("cp_greedy_embeddings.data")
-    if layout == "unrolled":
-        tables = [external(f"embed_{i}", [VOCAB, WIDTH], embed_data.name, i * head_size, head_size)
-                  for i in range(STEPS - 1)]
-    else:
-        tables = [external("embed_tables", list(embeddings.shape), embed_data.name, 0, embeddings.nbytes)]
+    tables = [external("embed_tables", list(embeddings.shape), "cp_greedy_embeddings.data", 0, embeddings.nbytes)]
     nodes, (keys, values, logits, code) = emit_step(
         body, weights, "prefill/", "prefix_embeds", "empty_cache", "empty_cache", "head_0",
     )
     logits_rows, code_rows = ["first_logits"], ["first_code"]
     nodes += [op("Unsqueeze", [logits, "axis0"], "first_logits"), op("Unsqueeze", [code, "axis0"], "first_code")]
 
-    if layout == "unrolled":
-        for step in range(1, STEPS):
-            scope = f"decode{step}/"
-            nodes.extend([op("Gather", [f"embed_{step - 1}", code], scope + "row"),
-                          op("Unsqueeze", [scope + "row", "axis1"], scope + "embed")])
-            step_nodes, (keys, values, logits, code) = emit_step(
-                body, weights, scope, scope + "embed", keys, values, f"head_{step}",
-            )
-            nodes.extend(step_nodes)
-            logits_rows.append(scope + "scan_logits")
-            code_rows.append(scope + "scan_code")
-            nodes.extend([op("Unsqueeze", [logits, "axis0"], logits_rows[-1]),
-                          op("Unsqueeze", [code, "axis0"], code_rows[-1])])
-    elif layout == "loop":
-        constants += [init("decode_count", STEPS - 1), init("loop_true", True, np.bool_), init("one", 1)]
-        prelude = [
-            op("Unsqueeze", ["iteration", "axis0"], "embed_index"),
-            op("Concat", ["embed_index", "last_code"], "pair", axis=0),
-            op("Unsqueeze", ["pair", "axis0"], "lookup"),
-            op("GatherND", ["embed_tables", "lookup"], "embed_row"),
-            op("Unsqueeze", ["embed_row", "axis1"], "decode_embed"),
-            op("Add", ["iteration", "one"], "head_index"),
-            op("Gather", ["lm_head_weights", "head_index"], "loop_head"),
-        ]
-        steps, (new_keys, new_values, new_logits, new_code) = emit_step(
-            body, weights, "loop/", "decode_embed", "loop_keys", "loop_values", "loop_head",
-        )
-        steps += [op("Identity", ["continue"], "next_condition"), op("Identity", [new_code], "scanned_code")]
-        loop_body = h.make_graph(prelude + steps, "GreedyDecodeBody", [
-            value("iteration", T.INT64, []), value("continue", T.BOOL, []), value("last_code", T.INT64, [1]),
-            value("loop_keys", T.FLOAT, CACHE), value("loop_values", T.FLOAT, CACHE),
-        ], [
-            value("next_condition", T.BOOL, []), value(new_code, T.INT64, [1]),
-            value(new_keys, T.FLOAT, CACHE), value(new_values, T.FLOAT, CACHE),
-            value("scanned_code", T.INT64, [1]), value(new_logits, T.FLOAT, [1, VOCAB]),
-        ])
-        keys, values = "loop_final_keys", "loop_final_values"
-        nodes.append(h.make_node("Loop", ["decode_count", "loop_true", code, "prefill/present_keys", "prefill/present_values"],
-                                 ["loop_final_code", keys, values, "remaining_codes", "remaining_logits"],
-                                 name="GreedyDecode", body=loop_body))
-        logits_rows.append("remaining_logits")
-        code_rows.append("remaining_codes")
-    else:
-        raise ValueError(f"Unsupported layout: {layout}")
-
-    nodes += [op("Concat", code_rows, "time_major_codes", axis=0),
-              op("Transpose", ["time_major_codes"], "codes", perm=[1, 0]),
-              op("Concat", logits_rows, "frame_logits", axis=0),
-              op("Identity", [keys], "final_keys"), op("Identity", [values], "final_values")]
+    constants += [init("decode_count", STEPS - 1), init("loop_true", True, np.bool_), init("one", 1)]
+    prelude = [
+        op("Unsqueeze", ["iteration", "axis0"], "embed_index"),
+        op("Concat", ["embed_index", "last_code"], "pair", axis=0),
+        op("Unsqueeze", ["pair", "axis0"], "lookup"),
+        op("GatherND", ["embed_tables", "lookup"], "embed_row"),
+        op("Unsqueeze", ["embed_row", "axis1"], "decode_embed"),
+        op("Add", ["iteration", "one"], "head_index"),
+        op("Gather", ["lm_head_weights", "head_index"], "loop_head"),
+    ]
+    steps, (new_keys, new_values, new_logits, new_code) = emit_step(
+        body, weights, "loop/", "decode_embed", "loop_keys", "loop_values", "loop_head",
+    )
+    steps += [op("Identity", ["continue"], "next_condition"), op("Identity", [new_code], "scanned_code")]
+    loop_body = h.make_graph(prelude + steps, "GreedyDecodeBody", [
+        value("iteration", T.INT64, []), value("continue", T.BOOL, []), value("last_code", T.INT64, [1]),
+        value("loop_keys", T.FLOAT, CACHE), value("loop_values", T.FLOAT, CACHE),
+    ], [
+        value("next_condition", T.BOOL, []), value(new_code, T.INT64, [1]),
+        value(new_keys, T.FLOAT, CACHE), value(new_values, T.FLOAT, CACHE),
+        value("scanned_code", T.INT64, [1]), value(new_logits, T.FLOAT, [1, VOCAB]),
+    ])
+    keys, values = "loop_final_keys", "loop_final_values"
+    nodes.append(h.make_node("Loop", ["decode_count", "loop_true", code, "prefill/present_keys", "prefill/present_values"],
+                             ["loop_final_code", keys, values, "remaining_codes", "remaining_logits"],
+                             name="GreedyDecode", body=loop_body))
+    logits_rows.append("remaining_logits")
+    code_rows.append("remaining_codes")
+    nodes += frame_outputs(code_rows, logits_rows, keys, values)
     graph = h.make_graph(nodes, "Qwen3TTSGreedyFrame", [value("prefix_embeds", T.FLOAT, [1, 2, WIDTH])], [
         value("codes", T.INT64, [1, STEPS]), value("frame_logits", T.FLOAT, [STEPS, 1, VOCAB]),
         value("final_keys", T.FLOAT, [5, 1, 8, 16, 128]), value("final_values", T.FLOAT, [5, 1, 8, 16, 128]),
-    ], initializer=constants + tables + fixed_heads + [w for w in weights if w.name != packed_head.name or layout == "loop"])
-    model = h.make_model(graph, opset_imports=[h.make_opsetid("", 17)])
-    target = source.with_name(f"cp_greedy_{layout}.onnx")
-    atomic_write(target, model.SerializeToString())
-    onnx.checker.check_model(str(target))
-    return target
+    ], initializer=constants + tables + fixed_heads(packed_head, [0]) + weights)
+    return save_graph(graph, source.with_name("cp_greedy_loop.onnx"))
 
 
 def host_frame(session, prefix, embeddings):
@@ -197,6 +233,26 @@ def host_frame(session, prefix, embeddings):
     return [np.stack(codes, axis=1), np.stack(logits_rows), keys, values], runtime_ns
 
 
+def grouped_frame(sessions, prefix):
+    feed = {"prefix_embeds": prefix}
+    codes, logits = [], []
+    for session in sessions:
+        group_codes, group_logits, keys, values = session.run(OUTPUTS, feed)
+        codes.append(group_codes)
+        logits.append(group_logits)
+        feed = {"previous_code": group_codes[:, -1], "past_keys": keys, "past_values": values}
+    return [np.concatenate(codes, axis=1), np.concatenate(logits), keys, values]
+
+
+def open_variant(variant, paths, embeddings):
+    sessions = [make_session(path, low_memory=True) for path in paths]
+    if variant == "host":
+        return lambda prefix: host_frame(sessions[0], prefix, embeddings)
+    if variant == "grouped":
+        return lambda prefix: (grouped_frame(sessions, prefix), None)
+    return lambda prefix: (sessions[0].run(OUTPUTS, {"prefix_embeds": prefix}), None)
+
+
 def validate(reference, actual):
     result = output_error(dict(zip(OUTPUTS, reference)), dict(zip(OUTPUTS, actual)))
     logits = reference[1]
@@ -217,7 +273,7 @@ def main():
     cli.add_argument("--prefixes", type=Path, help="FP32 Talker hidden/codec-0 prefixes in a [N,1,2,1024] .npy")
     cli.add_argument("--cases", type=int, default=12)
     cli.add_argument("--repeats", type=int, default=20)
-    cli.add_argument("--layouts", nargs="+", choices=("loop", "unrolled"), default=("loop", "unrolled"))
+    cli.add_argument("--layouts", nargs="+", choices=("loop", "unrolled", "grouped"), default=("loop", "unrolled"))
     args = cli.parse_args()
     if not (2 <= args.cases <= 128 and 2 <= args.repeats <= 200):
         cli.error("Expected 2–128 validation cases and 2–200 timing repeats")
@@ -232,7 +288,15 @@ def main():
         raise ValueError("Unexpected codec embedding shape or dtype")
     source = folder / "code_predictor.onnx"
     atomic_write(source.with_name("cp_greedy_embeddings.data"), embeddings.tobytes())
-    models = {layout: build(source, embeddings, layout) for layout in dict.fromkeys(args.layouts)}
+    models = {}
+    for layout in dict.fromkeys(args.layouts):
+        if layout == "loop":
+            models[layout] = [build_loop(source, embeddings)]
+        elif layout == "unrolled":
+            models[layout] = [build_static(source, 0, STEPS)]
+        else:
+            models[layout] = [build_static(source, first, first + GROUP_SIZE)
+                              for first in range(0, STEPS, GROUP_SIZE)]
     print("Built", ", ".join(models), flush=True)
     if args.prefixes:
         prefixes = np.load(args.prefixes, allow_pickle=False)
@@ -247,45 +311,45 @@ def main():
         input_origin = "Deterministic synthetic two-vector prefixes; real pinned predictor weights and codec embeddings"
     validation, references = {}, []
     timing = {variant: [] for variant in ("host", "host_calls", "host_glue", *models)}
-    variants = {"host": source, **models}
-    # Only one session is resident. Traverse variants in both directions to
-    # reduce sensitivity to CPU warm-up without holding several weight sets.
+    variants = {"host": [source], **models}
+    # Keep only the sessions for the active variant resident.
     for block, schedule in enumerate((variants, reversed(variants))):
         for variant in schedule:
-            session = make_session(variants[variant], low_memory=True)
+            run = open_variant(variant, variants[variant], embeddings)
             if block == 0:
                 if variant == "host":
-                    references = [host_frame(session, prefix, embeddings)[0] for prefix in prefixes]
+                    references = [run(prefix)[0] for prefix in prefixes]
                 else:
                     validation[variant] = [
-                        validate(expected, session.run(OUTPUTS, {"prefix_embeds": prefix}))
+                        validate(expected, run(prefix)[0])
                         for expected, prefix in zip(references, prefixes)
                     ]
             sample_indices = range(args.repeats // 2 * block, args.repeats // 2 if block == 0 else args.repeats)
             for index in [*range(-3, 0), *sample_indices]:
                 prefix = prefixes[index % len(prefixes)]
                 start = time.perf_counter_ns()
-                if variant == "host":
-                    _, call_ns = host_frame(session, prefix, embeddings)
-                else:
-                    session.run(OUTPUTS, {"prefix_embeds": prefix})
+                _, call_ns = run(prefix)
                 elapsed = time.perf_counter_ns() - start
                 if index >= 0:
                     timing[variant].append(elapsed / 1e6)
                     if variant == "host":
                         timing["host_calls"].append(call_ns / 1e6)
                         timing["host_glue"].append((elapsed - call_ns) / 1e6)
-            del session
+            del run
             print(f"Block {block + 1}: {variant}", flush=True)
     print(f"Compared {len(prefixes)} frames × {STEPS} codes", flush=True)
-    work = core.root / "qwen3-tts-0.6b" / "greedy-frame"
+    experiment = "greedy-grouped" if "grouped" in models else "greedy-frame"
+    work = core.root / "qwen3-tts-0.6b" / experiment
     work.mkdir(parents=True, exist_ok=True)
     np.save(work / "prefixes.npy", prefixes)
-    results = {"source_sha256": FILES, "embedding_sha256": EMBEDDING_FILES, "paths": {key: str(path) for key, path in models.items()},
+    results = {"source_sha256": FILES, "embedding_sha256": EMBEDDING_FILES,
+               "paths": {name: [str(path) for path in paths] if name == "grouped" else str(paths[0])
+                         for name, paths in models.items()},
+               "calls_per_frame": {"host": STEPS, **{name: len(paths) for name, paths in models.items()}},
                "input_origin": input_origin,
                "provider": "CPUExecutionProvider", "threads": 1, "optimization": "ORT_DISABLE_ALL",
                "cpu_prepacking": False, "cpu_mem_arena": False, "mem_pattern": False,
-               "measurement": "Forward and reverse variant blocks, one resident session, three warmup frames per variant/block",
+               "measurement": "Forward and reverse blocks, sessions resident per variant, three warmup frames per variant/block",
                "oracle_codes": [expected[0][0].tolist() for expected in references],
                "validation": validation, "timing": {name: summary(samples) for name, samples in timing.items()}}
     atomic_write(work / "results.json", encode(results))

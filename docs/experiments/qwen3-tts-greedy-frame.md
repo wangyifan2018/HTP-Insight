@@ -38,3 +38,24 @@ SM6650 设备日志显示 `createGraphsFromIrGraph failed` 和 `Graph Prepare fa
 脚本将模型和外置张量放在同一 Inbox 子目录。可用 `--prefixes <prefixes.npy>` 传入从实际 Talker 缓存的 FP32 `[N,1,2,1024]` 前缀。用真实前缀验收时先逐步检查 15 个 code，再用同设备、相同量化、同样的预热和模型常驻条件测 15 次宿主调用与静态单调用的整帧 p50/p95。设备端优先解决 CP 单步的整数路径，随后验证静态展开中 ArgMax、Gather 和中间 KV 均在目标后端执行。固定容量 KV 和消除 Host/Device 往返可分别做后续 A/B。
 
 如果生产 CP 使用 temperature/top-k/top-p，greedy 等价性只覆盖改用 greedy 后的基线。要保留现有采样，应为每帧提供 15 个相同的随机数，在图内复用原过滤、归一化和选码约定，再逐步对照回放的 code。优化保留采样时，仍需用整句音频核查模型质量。投机路径需要将提议与验证合入同一次设备提交，并单独测接受率和回退成本。
+
+## 三组五步复验
+
+```bash
+.venv/bin/python -m scripts.fuse_qwen3_tts_cp --mirror --layouts grouped --cases 12 --repeats 20
+```
+
+静态组覆盖 residual codebook 1–5、6–10、11–15。首组接收两向量前缀，后两组只接收上一组末尾 code 和 K/V。两个边界的 cache 长度固定为 6、11。按当前 FP32 导出计算，两处需交接的 K/V 数据合计 680 KiB，每份数据只计一次。设备端是否实际复制取决于运行时缓冲区注册和绑定。ONNX 文件引用同一组外置 Transformer 权重。
+
+在相同 12 个确定性合成前缀上，三组输出 **180/180** 个 code 与原逐步 greedy 一致，各步 logits 和最终 K/V 的最大绝对误差均为 **0**。同时验证了旧单图导出在共用静态构建路径后的逐元素一致性。
+
+| 同轮 ORT CPU 对照 | 宿主调用/帧 | p50 | p95 |
+| --- | ---: | ---: | ---: |
+| 原 15 次调用 | 15 | 443.78 ms | 504.44 ms |
+| 三组五步 | 3 | 436.14 ms | 504.07 ms |
+
+每侧 20 个计时帧，使用前述低内存配置和正反顺序，计时期间本方案的会话保持常驻。合组 p50 下降 **1.72%**，p95 变化小于 **0.1%**。 [分组原始样本与数值核对](../../runs/qwen3-tts-0.6b/greedy-grouped/results.json)
+
+QAIRT 2.50.40 成功转换三个 FP32 DLC，约为 373、381、381 MiB。只将首组 FP32 DLC 上机做图准备预检。SM6650 在 `prefill//model/rotary_emb/MatMul` 拒绝 FP16，尚无端上延迟。另从原图单独提取第一层输入 RMSNorm，使用独立校准输入生成 AIMET W8A8、W8A16 和对称 W16A16 编码，再将对称编码等价重映射成 `int16`、零点 0。所有探针都完成转换，设备日志显示融合后的 RMSNorm 仍走到 FP16 校验。 [首组设备日志](../../runs/qwen3-tts-0.6b/greedy-grouped/qairt/steps-01_05.fp32.qnn-logcat.log) · [RMSNorm W8A8](../../runs/qwen3-tts-0.6b/greedy-grouped/qairt/norm-w8a8.qnn-logcat.log) · [RMSNorm W8A16](../../runs/qwen3-tts-0.6b/greedy-grouped/qairt/norm-w8a16.qnn-logcat.log) · [RMSNorm int16](../../runs/qwen3-tts-0.6b/greedy-grouped/qairt/norm-int16.qnn-logcat.log)
+
+当前两项可分别验证的改动是将固定序列位置的 RoPE 常量化，以及让 RMSNorm 通过整数路径执行。先用最小图和单步 CP 确定量化与 code 验收，再烧录完整三组。这样能在相同后端上测到 15→3 次提交和 KV 交接的净收益。
