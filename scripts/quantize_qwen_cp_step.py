@@ -207,11 +207,15 @@ def main():
         result = session.run(outputs, feed)
         actual = dict(zip([*OUTPUTS, *taps], result))
         expected = {name: reference[name][index] for name in OUTPUTS}
-        case = {"reference_code": int(expected["codes"].item()), "code": int(actual["codes"].item())}
+        want_codes = np.asarray(expected["codes"]).reshape(-1)
+        got_codes = np.asarray(actual["codes"]).reshape(-1)
+        case = {"reference_codes": want_codes.tolist(), "codes": got_codes.tolist(),
+                "code_matches": int(np.sum(want_codes == got_codes)), "code_count": int(want_codes.size),
+                "equal_codes": int(np.array_equal(want_codes, got_codes))}
         case["logits_mean_abs"], case["logits_max_abs"] = errors(expected["frame_logits"], actual["frame_logits"])
-        logits = np.asarray(actual["frame_logits"])[:, -1, :]
-        top = np.partition(logits, -2, axis=-1)[..., -2:]
-        case["replay_top2_margin"] = float((top[..., 1] - top[..., 0]).item())
+        logits = np.asarray(actual["frame_logits"]).reshape(-1, 2048)
+        top = np.partition(logits, -2, axis=-1)[:, -2:]
+        case["replay_top2_margin"] = float(np.min(top[:, 1] - top[:, 0]))
         for name in OUTPUTS[2:]:
             tokens = np.mean(np.abs(actual[name].astype(np.float64) - expected[name]), axis=(1, 2, 4))
             case[f"{name}_token_mae"] = tokens.tolist()
@@ -223,7 +227,9 @@ def main():
     np.savez(args.output / "taps.npz", **{name: np.stack(rows) for name, rows in collected.items()})
     document = {
         "platform": "AIMET Q/DQ CPU", "model": str(args.model), "encodings": str(args.encodings or "calibrated"),
-        "case_count": len(cases), "matched_codes": sum(case["code"] == case["reference_code"] for case in cases),
+        "case_count": len(cases), "matched_codes": sum(case["equal_codes"] for case in cases),
+        "code_matches": sum(case["code_matches"] for case in cases),
+        "code_count": sum(case["code_count"] for case in cases),
         "setting_mismatches": len(mismatches), "unquantized_rows_dropped": dropped,
         "disabled_quantizers": disabled,
         "layers_tapped": layers, "cases": cases,
