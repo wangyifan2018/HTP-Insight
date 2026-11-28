@@ -22,6 +22,9 @@ MASK_SHAPE = (1, 1, 2, 2)
 MASK_LAYERS = 5
 MASK_PENALTIES = (8, 16, 32, 64, 128)
 MASK_LEAKAGE_LIMIT = 1e-7
+RESIDUAL_PREFIX = "prefill//model/"
+TOKEN_INDICES = ("cp_residual_token_0", "cp_residual_token_1")
+PREFIX_INPUTS = ("prefix_token_0", "prefix_token_1")
 
 
 def integer_attention_nodes(nodes, *, finite_softmax=False, external_names=()):
@@ -90,11 +93,76 @@ def remove_unused(graph, nodes):
     return list(reversed(active))
 
 
+def split_residual_tokens(nodes, weights, norm_scopes, *, from_input=False):
+    layers = [f"{RESIDUAL_PREFIX}layers.{layer}/" for layer in range(0 if from_input else 2, 5)]
+    split_norms = {RESIDUAL_PREFIX + "norm/"}
+    split_norms.update(layer + name for layer in layers for name in ("input_layernorm/", "post_attention_layernorm/"))
+    norms = [scope for scope in norm_scopes if scope in split_norms]
+    token_scopes = [*norms, *(layer + "mlp/" for layer in layers)]
+    residual_names = {layer + name for layer in layers for name in ("Add", "Add_1")}
+    static = {weight.name for weight in weights}
+    static.update(name for node in nodes if node.op_type == "Constant" for name in node.output)
+    supported = {"Add", "Cast", "Div", "MatMul", "Mul", "Pow", "ReduceSum", "Sigmoid", "Sqrt"}
+    pairs = {"prefix_embeds": PREFIX_INPUTS} if from_input else {}
+    joined, rewritten, found = set(), [], set()
+
+    def split(name):
+        if name not in pairs:
+            rows = tuple(f"{name}/GatherToken{token}" for token in range(2))
+            rewritten.extend(op("Gather", [name, index], row, axis=1) for index, row in zip(TOKEN_INDICES, rows))
+            pairs[name] = rows
+            joined.add(name)
+        return pairs[name]
+
+    def join(name):
+        if name in pairs and name not in joined:
+            rewritten.append(op("Concat", pairs[name], name, axis=1))
+            joined.add(name)
+
+    for node in nodes:
+        scope = next((prefix for prefix in token_scopes if node.name.startswith(prefix)), None)
+        residual = node.name in residual_names
+        if node.op_type == "Constant" or (scope is None and not residual):
+            for name in node.input:
+                join(name)
+            rewritten.append(node)
+            continue
+        if node.op_type not in supported or len(node.output) != 1 or (residual and node.op_type != "Add"):
+            raise ValueError(f"Unexpected tokenwise node {node.name}")
+        if residual:
+            found.add(node.name)
+        outgoing = []
+        for token in range(2):
+            clone = onnx.NodeProto()
+            clone.CopyFrom(node)
+            if scope:
+                token_scope = f"{scope}Token{token}/"
+                clone.name = token_scope + node.name.removeprefix(scope)
+                if not node.output[0].startswith(scope):
+                    raise ValueError(f"Unexpected tokenwise output {node.output[0]}")
+                clone.output[0] = token_scope + node.output[0].removeprefix(scope)
+            else:
+                clone.name = f"{node.name}/Token{token}"
+                clone.output[0] = f"{node.output[0]}/Token{token}"
+            for i, name in enumerate(node.input):
+                if name and name not in static:
+                    clone.input[i] = split(name)[token]
+            outgoing.append(clone.output[0])
+            rewritten.append(clone)
+        pairs[node.output[0]] = tuple(outgoing)
+    if found != residual_names or len(norms) != 2 * len(layers) + 1:
+        raise ValueError("Unexpected number of residual additions or normalization scopes to split")
+    guarded_scopes = [scope for scope in norm_scopes if scope not in norms]
+    guarded_scopes.extend(f"{scope}Token{token}/" for scope in norms for token in range(2))
+    return rewritten, guarded_scopes
+
+
 def external_mask_names(per_layer):
     return tuple(f"{MASK_INPUT}_{i}" for i in range(MASK_LAYERS)) if per_layer else (MASK_INPUT,)
 
 
-def prepare_model(source: Path, *, integer_attention=False, finite_softmax=False, external_mask=False, per_layer_mask=False):
+def prepare_model(source: Path, *, integer_attention=False, finite_softmax=False, external_mask=False,
+                  per_layer_mask=False, split_residual=False, split_input=False):
     specialized = build_static(source, 0, 1, rotary=fixed_rotary_tables(source))
     graph = onnx.load(specialized, load_external_data=False).graph
     original = onnx.load(source, load_external_data=False).graph
@@ -130,6 +198,15 @@ def prepare_model(source: Path, *, integer_attention=False, finite_softmax=False
     if finite_softmax:
         first_row = np.broadcast_to(np.array([1, 0], np.float32), (1, 16, 1, 2)).copy()
         weights.extend([init("cp_second_query_index", [1]), init("cp_first_query_probabilities", first_row, np.float32)])
+    if split_residual:
+        weights.extend(init(name, [i]) for i, name in enumerate(TOKEN_INDICES))
+        nodes, scopes = split_residual_tokens(nodes, [*graph.initializer, *weights], scopes, from_input=split_input)
+    if split_input:
+        if [tensor.name for tensor in graph.input] != ["prefix_embeds"]:
+            raise ValueError("Expected the fixed two-token prefix input")
+        del graph.input[:]
+        graph.input.extend(helper.make_tensor_value_info(name, onnx.TensorProto.FLOAT, [1, 1, WIDTH])
+                           for name in PREFIX_INPUTS)
     graph.initializer.extend(weights)
     active = remove_unused(graph, nodes)
     del graph.node[:]
@@ -140,6 +217,8 @@ def prepare_model(source: Path, *, integer_attention=False, finite_softmax=False
     if external_mask:
         graph.input.extend(helper.make_tensor_value_info(name, onnx.TensorProto.FLOAT, MASK_SHAPE) for name in external_names)
         filename = "cp_step01_layer_masks.onnx" if per_layer_mask else "cp_step01_external_mask.onnx"
+    if split_residual:
+        filename = "cp_step01_split_input.onnx" if split_input else "cp_step01_split_residual.onnx"
     return save_graph(graph, source.with_name(filename)), scopes
 
 
@@ -185,7 +264,13 @@ def mask_feeds(mask):
     raise ValueError("Expected one additive mask or one per Code Predictor layer")
 
 
-def compare_external_masks(model, calibration, holdouts, oracle, *, per_layer=False):
+def prefix_feeds(prefix, split_input):
+    if split_input:
+        return {name: prefix[:, i:i + 1, :] for i, name in enumerate(PREFIX_INPUTS)}
+    return {"prefix_embeds": prefix}
+
+
+def compare_external_masks(model, calibration, holdouts, oracle, *, per_layer=False, split_input=False, atol=1e-5):
     debug = onnx.load(model, load_external_data=False)
     producers = {output: node for node in debug.graph.node for output in node.output}
     softmax = [node for node in debug.graph.node if node.op_type == "Softmax"]
@@ -206,7 +291,7 @@ def compare_external_masks(model, calibration, holdouts, oracle, *, per_layer=Fa
         exact_mask = make_mask([np.inf] * MASK_LAYERS if per_layer else np.inf)
         calibration_gaps = np.max([
             [np.max(layer[..., 0, 1] - layer[..., 0, 0])
-             for layer in session.run(raw_scores, {"prefix_embeds": prefix, **mask_feeds(exact_mask)})]
+             for layer in session.run(raw_scores, {**prefix_feeds(prefix, split_input), **mask_feeds(exact_mask)})]
             for prefix in calibration
         ], axis=0)
         if not np.isfinite(calibration_gaps).all():
@@ -218,13 +303,13 @@ def compare_external_masks(model, calibration, holdouts, oracle, *, per_layer=Fa
         for penalty in candidates:
             feeds = mask_feeds(make_mask(penalty))
             leakage = max(float(np.max(layer[..., 0, 1])) for prefix in calibration
-                          for layer in session.run(taps, {"prefix_embeds": prefix, **feeds}))
+                          for layer in session.run(taps, {**prefix_feeds(prefix, split_input), **feeds}))
             if selected is None and leakage <= MASK_LEAKAGE_LIMIT:
                 selected = penalty
             checks, holdout_leakage = [], 0.
             for expected, prefix in zip(oracle, holdouts):
-                result = session.run(OUTPUTS + taps, {"prefix_embeds": prefix, **feeds})
-                checks.append(validate(expected, result[:len(OUTPUTS)]))
+                result = session.run(OUTPUTS + taps, {**prefix_feeds(prefix, split_input), **feeds})
+                checks.append(validate(expected, result[:len(OUTPUTS)], atol=atol))
                 holdout_leakage = max(holdout_leakage, max(float(np.max(layer[..., 0, 1])) for layer in result[len(OUTPUTS):]))
             sweep.append({"penalty": penalty, "calibration_masked_probability_max": leakage,
                           "holdout_masked_probability_max": holdout_leakage, "validation": checks})
@@ -238,7 +323,8 @@ def compare_external_masks(model, calibration, holdouts, oracle, *, per_layer=Fa
 def widen_encodings(path, report_path):
     report = json.loads(report_path.read_bytes())
     encodings = json.loads(path.read_bytes())
-    factors = {"prefix_embeds": 1.25}
+    inputs = PREFIX_INPUTS if report.get("split_prefix_input") else ("prefix_embeds",)
+    factors = dict.fromkeys(inputs, 1.25)
     for scope in report["norm_scopes"]:
         for suffix, factor in (("Cast_output_0", 1.25), ("Pow_output_0", 1.25 ** 2),
                                ("Mul_output_0", 1.5), ("Cast_1_output_0", 1.5)):
@@ -249,7 +335,7 @@ def widen_encodings(path, report_path):
         if factor and row["output_dtype"] == "uint16" and isinstance(row["y_scale"], (int, float)):
             row["y_scale"] *= factor
             guarded.append(row["name"])
-    if "prefix_embeds" not in guarded or not all(scope + "Mul_output_0" in guarded for scope in report["norm_scopes"]):
+    if not all(name in guarded for name in inputs) or not all(scope + "Mul_output_0" in guarded for scope in report["norm_scopes"]):
         raise ValueError("AIMET is missing a required uint16 normalization activation encoding")
     target = path.with_name(path.stem + "-tails" + path.suffix)
     atomic_write(target, encode(encodings))
@@ -265,6 +351,8 @@ def main():
     mask.add_argument("--finite-softmax", action="store_true", help="Use exact two-token causal rows without an infinity mask")
     mask.add_argument("--external-mask", action="store_true", help="Calibrate a finite host-generated additive mask")
     cli.add_argument("--per-layer-mask", action="store_true", help="Give each layer its own host mask and encoding")
+    cli.add_argument("--split-residual", action="store_true", help="Isolate tokenwise late-layer residual and MLP activations")
+    cli.add_argument("--split-input", action="store_true", help="Split the prefix and isolate tokenwise activations from layer 1")
     cli.add_argument("--guard-encodings", type=Path, help="Widen W8A16 activation ranges after AIMET calibration")
     cli.add_argument("--mirror", action="store_true", help="Use hf-mirror.com for missing pinned files")
     args = cli.parse_args()
@@ -272,6 +360,10 @@ def main():
         cli.error("Mask alternatives require --integer-attention")
     if args.per_layer_mask and not args.external_mask:
         cli.error("--per-layer-mask requires --external-mask")
+    if args.split_residual and not args.per_layer_mask:
+        cli.error("--split-residual requires --per-layer-mask")
+    if args.split_input and not args.split_residual:
+        cli.error("--split-input requires --split-residual")
     if args.guard_encodings:
         widen_encodings(args.guard_encodings, args.guard_encodings.with_name("fp32.json"))
         return
@@ -281,6 +373,8 @@ def main():
         experiment = "htp-single-step-finite"
     if args.external_mask:
         experiment = "htp-single-step-layer-mask" if args.per_layer_mask else "htp-single-step-external-mask"
+    if args.split_residual:
+        experiment = "htp-single-step-split-input" if args.split_input else "htp-single-step-split-residual"
     if args.prefixes or args.calibration_prefixes:
         experiment += "-custom"
     work = core.root / "qwen3-tts-0.6b" / experiment
@@ -290,7 +384,8 @@ def main():
     source = folder / "code_predictor.onnx"
     target, scopes = prepare_model(source, integer_attention=args.integer_attention,
                                    finite_softmax=args.finite_softmax, external_mask=args.external_mask,
-                                   per_layer_mask=args.per_layer_mask)
+                                   per_layer_mask=args.per_layer_mask, split_residual=args.split_residual,
+                                   split_input=args.split_input)
     calibration = read_prefixes(args.calibration_prefixes) if args.calibration_prefixes else synthetic_prefixes(CALIBRATION_SCALES * 3, seed=241)
     holdouts = read_prefixes(args.prefixes) if args.prefixes else synthetic_prefixes(HOLDOUT_SCALES, seed=307)
     if {x.tobytes() for x in calibration}.intersection(x.tobytes() for x in holdouts):
@@ -303,7 +398,11 @@ def main():
     del session
     mask_report, mask_passed = None, True
     if args.external_mask:
-        mask_report = compare_external_masks(target, calibration, holdouts, oracle, per_layer=args.per_layer_mask)
+        # Token splitting changes the MatMul row count. Keep exact greedy
+        # equality and allow FP32 rounding differences in logits and KV.
+        atol = 1e-4 if args.split_residual else 1e-5
+        mask_report = compare_external_masks(target, calibration, holdouts, oracle,
+                                             per_layer=args.per_layer_mask, split_input=args.split_input, atol=atol)
         np.save(work / "attention-mask.npy", make_mask(mask_report["selected_penalty"]), allow_pickle=False)
         selected = next(row for row in mask_report["sweep"] if row["penalty"] == mask_report["selected_penalty"])
         checks = selected["validation"]
@@ -317,6 +416,7 @@ def main():
                                       for i, name in enumerate(OUTPUTS)})
     atomic_write(report_path, encode({
         "source_sha256": FILES, "model": str(target), "norm_scopes": scopes, "calibration_count": len(calibration),
+        "split_prefix_input": args.split_input,
         "calibration_origin": str(args.calibration_prefixes) if args.calibration_prefixes else "Deterministic synthetic prefixes",
         "holdout_origin": str(args.prefixes) if args.prefixes else "Independent deterministic synthetic prefixes",
         "validation": checks,

@@ -298,8 +298,8 @@ def open_variant(variant, paths, embeddings):
     return lambda prefix: (sessions[0].run(OUTPUTS, {"prefix_embeds": prefix}), None)
 
 
-def validate(reference, actual):
-    result = output_error(dict(zip(OUTPUTS, reference)), dict(zip(OUTPUTS, actual)))
+def validate(reference, actual, *, atol=1e-5):
+    result = output_error(dict(zip(OUTPUTS, reference)), dict(zip(OUTPUTS, actual)), atol=atol)
     logits = reference[1]
     top = np.partition(logits, -2, axis=-1)[..., -2:]
     result.update(equal_codes=int(np.count_nonzero(reference[0] == actual[0])),

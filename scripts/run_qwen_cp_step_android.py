@@ -1,6 +1,7 @@
 """Check a compiled single-step Code Predictor against saved host references on SM6650."""
 
 import argparse
+import json
 from pathlib import Path
 import re
 import shlex
@@ -11,7 +12,7 @@ import numpy as np
 from htp_insight.android import AndroidRunner, TEMP_PATH
 from htp_insight.core import atomic_write, encode
 from scripts.fuse_qwen3_tts_cp import OUTPUTS, VOCAB, validate
-from scripts.validate_qwen_cp_step import causal_mask, mask_feeds, read_prefixes
+from scripts.validate_qwen_cp_step import causal_mask, mask_feeds, prefix_feeds, read_prefixes
 
 
 def read_code(file):
@@ -22,15 +23,18 @@ def read_code(file):
     return code.astype(np.int64).reshape(1, 1)
 
 
-def run(runner, work, dlc, prefixes, masks):
+def run(runner, work, dlc, prefixes, masks, *, split_input=False):
     if runner.adb(["get-state"]) != "device" or runner.shell(["getprop", "ro.soc.model"]) != "SM6650":
         raise ValueError("The current preflight targets an authorized SM6650 device")
     raw = []
     input_list = work / "input-list.txt"
     for index, sample in enumerate(prefixes):
-        path = work / f"prefix-{index:03}.raw"
-        atomic_write(path, sample.tobytes())
-        raw.append(path)
+        files = {}
+        for name, tensor in prefix_feeds(sample, split_input).items():
+            path = work / f"{name}-{index:03}.raw"
+            atomic_write(path, tensor.tobytes())
+            files[name] = path
+        raw.append(files)
     extra = {}
     for name, mask in masks.items():
         path = work / f"{name}.raw"
@@ -40,9 +44,12 @@ def run(runner, work, dlc, prefixes, masks):
     if not TEMP_PATH.fullmatch(remote):
         raise RuntimeError("ADB returned an unexpected directory")
     try:
-        mask_entry = "".join(f" {name}:={remote}/{path.name}" for name, path in extra.items())
-        input_list.write_text("".join(f"prefix_embeds:={remote}/{path.name}{mask_entry}\n" for path in raw))
-        for file in [*runner.tools("basic", True), dlc, input_list, *raw, *extra.values()]:
+        input_list.write_text("".join(
+            " ".join(f"{name}:={remote}/{path.name}" for name, path in {**files, **extra}.items()) + "\n"
+            for files in raw
+        ))
+        for file in [*runner.tools("basic", True), dlc, input_list,
+                     *(path for files in raw for path in files.values()), *extra.values()]:
             runner.adb(["push", str(file), f"{remote}/{file.name}"])
         runner.shell(["chmod", "755", f"{remote}/qnn-net-run", f"{remote}/qnn-profile-viewer"])
         env = ["env", f"LD_LIBRARY_PATH={remote}:/vendor/lib64",
@@ -78,12 +85,15 @@ def verify(work, oracle, count):
         expected = [oracle[name][i] for name in OUTPUTS]
         # Logits and KV error is diagnostic. Only the greedy code is the gate.
         check = validate(expected, actual)
-        cache_error = {}
+        cache_error, cache_token_error = {}, {}
         for index, name in enumerate(OUTPUTS[2:], start=2):
             err = np.abs(actual[index].astype(np.float64) - expected[index])
-            cache_error[name] = np.mean(err, axis=(1, 2, 3, 4)).tolist()
+            token_means = np.mean(err, axis=(1, 2, 4))
+            cache_token_error[name] = token_means.tolist()
+            cache_error[name] = np.mean(token_means, axis=1).tolist()
         check.update(reference_code=int(expected[0].item()), device_code=int(actual[0].item()),
-                     device_logits_argmax=int(np.argmax(actual[1])), cache_layer_mean_abs=cache_error)
+                     device_logits_argmax=int(np.argmax(actual[1])), cache_layer_mean_abs=cache_error,
+                     cache_layer_token_mean_abs=cache_token_error)
         checks.append(check)
     return checks
 
@@ -115,7 +125,9 @@ def main():
             if penalty <= 0 or not np.array_equal(value, causal_mask(penalty)):
                 parser.error("Expected a two-token causal mask with one negative entry")
             penalties[name] = penalty
-    run(runner, capture, args.dlc, prefixes, masks)
+    report = args.work / "fp32.json"
+    split_input = report.is_file() and bool(json.loads(report.read_bytes()).get("split_prefix_input"))
+    run(runner, capture, args.dlc, prefixes, masks, split_input=split_input)
     with np.load(args.work / "reference.npz", allow_pickle=False) as oracle:
         checks = verify(capture, oracle, len(prefixes))
     match = sum(row["equal_codes"] for row in checks)

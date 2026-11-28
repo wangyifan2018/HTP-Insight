@@ -122,3 +122,29 @@ prefixes=runs/qwen3-tts-0.6b/talker-prefixes
 ```
 
 省略 `--per-layer-mask` 可生成统一版。导出目录的 `attention-mask.npy` 存放校准选定的 mask。统一版绑定 `attention_mask`，分层版分别绑定 `attention_mask_0` 至 `attention_mask_4`。AIMET 校准和真机驱动都使用对应的 mask，与 `prefix_embeds` 一起传入。
+
+## 两个 token 的残差和归一化分别量化
+
+使用上节同一组 27 个 Talker 校准前缀、12 个独立留出前缀和分层 mask。第 3 层起，将残差、输入/注意力后 RMSNorm 和逐 token MLP 拆为两条 `[1,1,1024]` 路径。两条路径共享原始 ONNX 权重，输入 RMSNorm 后重新拼接，Attention 继续计算原来的因果关系。入口版把拆分提前到第 1 层，并给 Talker hidden 和 codebook 0 embedding 两个独立输入 `prefix_token_0`、`prefix_token_1`。
+
+两种改写的 FP32 greedy 均为 **12/12** 一致。第 3 层拆分的 logits / K / V 最大绝对误差分别为 **7.82×10⁻⁵ / 1.98×10⁻⁴ / 1.18×10⁻⁵**。入口拆分分别为 **6.68×10⁻⁵ / 1.28×10⁻⁴ / 2.56×10⁻⁵**。拆分改变了 MLP MatMul 的行数。对照保留精确 code 条件，浮点检查用 `atol=rtol=1e-4`。第 3 层版原来的 `atol=1e-5` 检查通过 6/12 组，12 个 code 也都一致，因此保留了该轮记录。 [第 3 层拆分 FP32](../../runs/qwen3-tts-0.6b/htp-single-step-split-residual-custom/fp32.json) · [原浮点容差](../../runs/qwen3-tts-0.6b/htp-single-step-split-residual-custom/fp32-strict.json) · [入口拆分 FP32](../../runs/qwen3-tts-0.6b/htp-single-step-split-input-custom/fp32.json)
+
+第 3 层拆分的 W8A16 DLC 在 SM6650 执行。第 4 层输入 RMSNorm 的 `ReduceSum` 量化步长原来共享 **3734.18**，拆分后分别为 **3734.18** 和 **0.002790**。第 4 层第二个 token 的 K 平均绝对误差从 **2.0712 降到 0.2125**，greedy code 从 **0/12 提升至 3/12**。第 1 层第二个 token 的 V 误差仍为约 **0.0952**，因此增加了入口拆分。 [配对真机数值](../../runs/qwen3-tts-0.6b/htp-single-step-split-residual-custom/paired-device-numeric.json) · [DLC 编码](../../runs/qwen3-tts-0.6b/htp-single-step-split-residual-custom/step-w8a16-tails.dlc-info.log)
+
+| SM6650 W8A16 | Greedy code 一致 | Logits 平均绝对误差 | K 平均绝对误差 | V 平均绝对误差 |
+| --- | ---: | ---: | ---: | ---: |
+| 共享残差，分层 mask | 0/12 | 3.3311 | 0.5401 | 0.2676 |
+| 从第 3 层拆分 | 3/12 | 1.9822 | 0.1932 | 0.1353 |
+| 从入口拆分 | 3/12 | 1.7997 | 0.1442 | 0.1062 |
+
+入口拆分将第 1 层第二个 token 的 V 误差降至 **0.00150**。两版匹配的是相同三个样本。三组真机结果使用相同的前缀和 mask，数值记录包含按层、按 token 的误差和设备 logits 的 ArgMax。首步 greedy 未过门槛，本轮继续保留单步验收范围，尚未进行延迟 A/B。 [三组配对真机数值](../../runs/qwen3-tts-0.6b/htp-single-step-split-input-custom/paired-device-numeric.json) · [入口版真机原件](../../runs/qwen3-tts-0.6b/htp-single-step-split-input-custom/step-w8a16-tails-ijq1csry/numeric.json)
+
+入口版用相同的 W8A16 编码加载 AIMET CPU Q/DQ 模拟，得到 **7/12** 个一致 code。加载报告记录了 **40 处**模拟器默认设置与保存编码之间的差异。该对照用于定位下一次检查范围，不能据此将真机误差直接归因于 QAIRT。后续应逐层核对 AIMET 张量与 DLC 最终采用的编码。 [CPU Q/DQ 数值](../../runs/qwen3-tts-0.6b/htp-single-step-split-input-custom/aimet-holdout-numeric.json) · [编码加载记录](../../runs/qwen3-tts-0.6b/htp-single-step-split-input-custom/aimet-holdout.log)
+
+```bash
+prefixes=runs/qwen3-tts-0.6b/talker-prefixes
+.venv/bin/python -m scripts.validate_qwen_cp_step --mirror --integer-attention --external-mask --per-layer-mask \
+  --split-residual --split-input --calibration-prefixes "$prefixes/calibration.npy" --prefixes "$prefixes/holdouts.npy"
+```
+
+省略 `--split-input` 可重现第 3 层拆分。入口版的 AIMET 校准将每个 `[1,2,1024]` 前缀按序列轴拆成两个具名输入，设备驱动根据 `fp32.json` 使用同样的输入契约。
