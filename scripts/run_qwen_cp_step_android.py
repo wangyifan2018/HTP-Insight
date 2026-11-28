@@ -11,7 +11,7 @@ import numpy as np
 from htp_insight.android import AndroidRunner, TEMP_PATH
 from htp_insight.core import atomic_write, encode
 from scripts.fuse_qwen3_tts_cp import OUTPUTS, VOCAB, validate
-from scripts.validate_qwen_cp_step import read_prefixes
+from scripts.validate_qwen_cp_step import causal_mask, mask_feeds, read_prefixes
 
 
 def read_code(file):
@@ -22,7 +22,7 @@ def read_code(file):
     return code.astype(np.int64).reshape(1, 1)
 
 
-def run(runner, work, dlc, prefixes):
+def run(runner, work, dlc, prefixes, masks):
     if runner.adb(["get-state"]) != "device" or runner.shell(["getprop", "ro.soc.model"]) != "SM6650":
         raise ValueError("The current preflight targets an authorized SM6650 device")
     raw = []
@@ -31,12 +31,18 @@ def run(runner, work, dlc, prefixes):
         path = work / f"prefix-{index:03}.raw"
         atomic_write(path, sample.tobytes())
         raw.append(path)
+    extra = {}
+    for name, mask in masks.items():
+        path = work / f"{name}.raw"
+        atomic_write(path, mask.tobytes())
+        extra[name] = path
     remote = runner.shell(["mktemp", "-d", "/data/local/tmp/htp-insight.XXXXXX"])
     if not TEMP_PATH.fullmatch(remote):
         raise RuntimeError("ADB returned an unexpected directory")
     try:
-        input_list.write_text("".join(f"prefix_embeds:={remote}/{path.name}\n" for path in raw))
-        for file in [*runner.tools("basic", True), dlc, input_list, *raw]:
+        mask_entry = "".join(f" {name}:={remote}/{path.name}" for name, path in extra.items())
+        input_list.write_text("".join(f"prefix_embeds:={remote}/{path.name}{mask_entry}\n" for path in raw))
+        for file in [*runner.tools("basic", True), dlc, input_list, *raw, *extra.values()]:
             runner.adb(["push", str(file), f"{remote}/{file.name}"])
         runner.shell(["chmod", "755", f"{remote}/qnn-net-run", f"{remote}/qnn-profile-viewer"])
         env = ["env", f"LD_LIBRARY_PATH={remote}:/vendor/lib64",
@@ -97,12 +103,25 @@ def main():
         parser.error("--dlc must point to a compiled local DLC")
     capture = Path(mkdtemp(prefix=args.dlc.stem + "-", dir=args.work))
     runner = AndroidRunner(args.adb, args.serial, args.sdk, "v73", 180)
-    run(runner, capture, args.dlc, prefixes)
+    mask_path = args.work / "attention-mask.npy"
+    masks, penalties = {}, {}
+    if mask_path.is_file():
+        mask = np.load(mask_path, allow_pickle=False)
+        if mask.dtype != np.float32 or not np.isfinite(mask).all():
+            parser.error("Expected finite FP32 attention masks")
+        masks = mask_feeds(mask)
+        for name, value in masks.items():
+            penalty = -float(value[0, 0, 0, 1])
+            if penalty <= 0 or not np.array_equal(value, causal_mask(penalty)):
+                parser.error("Expected a two-token causal mask with one negative entry")
+            penalties[name] = penalty
+    run(runner, capture, args.dlc, prefixes, masks)
     with np.load(args.work / "reference.npz", allow_pickle=False) as oracle:
         checks = verify(capture, oracle, len(prefixes))
     match = sum(row["equal_codes"] for row in checks)
     atomic_write(capture / "numeric.json", encode({
         "platform": "SM6650", "matched_codes": match, "case_count": len(checks), "validation": checks,
+        **({"external_mask_penalties": penalties} if penalties else {}),
     }))
     print(f"{match}/{len(checks)} matched greedy codes; {capture}")
     if match != len(checks):

@@ -101,3 +101,24 @@ prefixes=runs/qwen3-tts-0.6b/talker-prefixes
 ```
 
 在独立 AIMET ONNX 环境用产出的 `calibration.npy` 计算 W8A16 编码。设备的原始输入键为 `prefix_embeds`。用 `scripts.validate_qwen_cp_step --guard-encodings <encodings>` 扩展 norm 的激活边界，使用同版本 QAIRT 转换，再用 `scripts.run_qwen_cp_step_android --sdk <SDK> --dlc <DLC> --work <目录>` 比较逐码结果。设备目录记录额外的 logits argmax 和逐层 KV 误差。
+
+## 宿主生成有限负值的 additive mask
+
+将因果 mask 作为外部 FP32 输入，广播到 16 个头。模型执行 `Softmax(QKᵀ / √d + mask)`，mask 在允许位置为 0，在固定两 token prefill 的唯一遮蔽位置为负值。分层变体为每层使用独立输入和量化编码。同一版 Talker 生成的 27 个校准前缀用于选择负值和计算 W8A16 编码，之前的 12 个留出前缀用于验证。 [Softmax 算子定义](https://onnx.ai/onnx/operators/onnx__Softmax.html)
+
+FP32 测量每层第一个 query 中被遮 key 相对允许 key 的最大分数优势，依次为 **6.50、9.24、4.48、1533.01、32.27**。用 `exp(分数优势 − 负值幅度)` 上界来选遮蔽幅度，校准目标为被遮概率不超过 `1e-7`，另留 25% 余量。统一试验的 `−8` 到 `−128` 都出现被遮概率达到 1 的样本，即使这批前缀最终 greedy code 偶然相同。 [FP32 扫描](../../runs/qwen3-tts-0.6b/htp-single-step-external-mask-custom/fp32.json)
+
+| 宿主 mask | FP32 code 对照 | FP32 logits / KV 最大绝对误差 | FP32 留出最大被遮概率 | SM6650 W8A16 code 对照 |
+| --- | ---: | ---: | ---: | ---: |
+| 全层 `−1944` | 12/12 | 0 / 0 | 0 | 0/12 |
+| 分层 `−32, −32, −32, −1944, −64` | 12/12 | 0 / 0 | 5.72×10⁻¹² | 0/12 |
+
+两个 W8A16 DLC 都在 SM6650 执行。DLC 查看器显示分层版将首层 Softmax 前的量化步长从 **0.029875** 降至 **0.000700**。第四层仍使用统一版相同的步长，约 **0.067114**。两版的后两层 KV 误差与显式因果行方案相同，所有设备 code 仍为 0。整步 greedy 门槛未通过，延迟 A/B 尚未进行。 [分层 FP32 记录](../../runs/qwen3-tts-0.6b/htp-single-step-layer-mask-custom/fp32.json) · [统一 mask 真机结果](../../runs/qwen3-tts-0.6b/htp-single-step-external-mask-custom/step-w8a16-tails-ll2ezlt3/numeric.json) · [分层 mask 真机结果](../../runs/qwen3-tts-0.6b/htp-single-step-layer-mask-custom/step-w8a16-tails-4z0hhw59/numeric.json) · [分层 DLC 编码](../../runs/qwen3-tts-0.6b/htp-single-step-layer-mask-custom/step-w8a16-tails.dlc-info.log)
+
+```bash
+prefixes=runs/qwen3-tts-0.6b/talker-prefixes
+.venv/bin/python -m scripts.validate_qwen_cp_step --mirror --integer-attention --external-mask --per-layer-mask \
+  --calibration-prefixes "$prefixes/calibration.npy" --prefixes "$prefixes/holdouts.npy"
+```
+
+省略 `--per-layer-mask` 可生成统一版。导出目录的 `attention-mask.npy` 存放校准选定的 mask。统一版绑定 `attention_mask`，分层版分别绑定 `attention_mask_0` 至 `attention_mask_4`。AIMET 校准和真机驱动都使用对应的 mask，与 `prefix_embeds` 一起传入。
