@@ -53,6 +53,24 @@
 闭环逐码会归零(W8 26/576、AdaRound 20/576),但音频仍正确——**逐码一致率不是音频质量的代理**,
 验收要用 ASR/WER。
 
+
+### 帧级 teacher-forcing 的音频(36 帧,固定 FP32 Talker 轨迹)
+
+同一段长句、同一 speaker,只替换 CP:
+
+| CP | ASR 转写 | 整帧逐码全等(36 帧) |
+| --- | --- | ---: |
+| FP32 | Hello, this is a short test of speech synthesis. | 36/36 |
+| W8 | 同上 | 6/36 |
+| 朴素 W4 | 同上 | 0/36 |
+| AdaRound W4 | 同上 | 0/36 |
+
+**重要发现**:teacher-forcing 下四种权重**都能被 ASR 正确转写**,连朴素 W4 也可以。原因是 teacher-forcing 把 Talker 的 hidden/code0 固定为 FP32 的值,词语信息主要来自 Talker 状态,15 个残差 codebook 的误差对可懂度影响较小。
+
+对比自由运行(闭环)的结果——那里 Talker 的下一帧输入来自 CP 生成的 code,朴素 W4 只出 "Hello!",AdaRound W4 能整句复述。
+
+结论:**音频验收必须用自由运行**,teacher-forcing 只能用来隔离 CP 的逐码误差;两者不能混用。
+
 ### 3.3 设备:4 位被拒的过程
 
 | 尝试 | 结果 |
