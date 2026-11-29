@@ -461,45 +461,62 @@ int run(const char* manifest, const char* prefixesPath, const char* masksPath,
     runtime.open();
     GraphOptions baselineOptions;
     baselineOptions.optimization = static_cast<int>(envSetting("HTP_INSIGHT_CP_BASELINE_OPT"));
-    std::ifstream entries(manifest);
-    std::vector<std::unique_ptr<Stage>> stages;
-    std::string path;
+    auto loadStages = [&](const char* path, const GraphOptions& options, size_t& total) {
+        std::ifstream entries(path);
+        std::vector<std::unique_ptr<Stage>> result;
+        std::string artifact;
+        size_t steps = 0;
+        while (entries >> steps >> artifact) {
+            if (!steps || steps > kSteps - total) throw std::runtime_error("Invalid graph step bounds");
+            std::cerr << "Preparing " << artifact << '\n';
+            auto stage = std::make_unique<Stage>(runtime, steps);
+            stage->load(artifact, options);
+            result.push_back(std::move(stage));
+            total += steps;
+        }
+        if (!entries.eof() || result.empty()) throw std::runtime_error("Invalid graph manifest");
+        return result;
+    };
     size_t total = 0;
-    size_t steps = 0;
-    while (entries >> steps >> path) {
-        if (!steps || steps > kSteps - total) throw std::runtime_error("Invalid graph step bounds");
-        std::cerr << "Preparing " << path << '\n';
-        auto stage = std::make_unique<Stage>(runtime, steps);
-        stage->load(path, baselineOptions);
-        stages.push_back(std::move(stage));
-        total += steps;
-    }
-    if (!entries.eof() || stages.empty()) throw std::runtime_error("Invalid DLC manifest");
+    auto stages = loadStages(manifest, baselineOptions, total);
     const bool paired = mode == "paired";
+    const std::string candidateArm = mode == "chain" ? "candidate_chain" : "fused";
     std::vector<std::unique_ptr<Stage>> candidate;
     std::vector<std::string> arms{mode};
     if (candidatePath) {
-        std::cerr << "Preparing " << candidatePath << '\n';
-        auto graph = std::make_unique<Stage>(runtime, total);
-        graph->load(candidatePath, {optimizationLevel,
-                                    envSetting("HTP_INSIGHT_CP_CANDIDATE_VTCM_MB"),
-                                    envSetting("HTP_INSIGHT_CP_CANDIDATE_HVX_THREADS"),
-                                    envSetting("HTP_INSIGHT_CP_CANDIDATE_PIN_WEIGHTS") != 0});
-        candidate.push_back(std::move(graph));
-        arms = {"lookup_a", "fused", "lookup_b"};
+        const GraphOptions options{optimizationLevel, envSetting("HTP_INSIGHT_CP_CANDIDATE_VTCM_MB"),
+                                   envSetting("HTP_INSIGHT_CP_CANDIDATE_HVX_THREADS"),
+                                   envSetting("HTP_INSIGHT_CP_CANDIDATE_PIN_WEIGHTS") != 0};
+        if (mode == "chain") {
+            size_t candidateTotal = 0;
+            candidate = loadStages(candidatePath, options, candidateTotal);
+            if (candidateTotal != total) throw std::runtime_error("Candidate must cover the same number of steps");
+        } else {
+            std::cerr << "Preparing " << candidatePath << '\n';
+            auto graph = std::make_unique<Stage>(runtime, total);
+            graph->load(candidatePath, options);
+            candidate.push_back(std::move(graph));
+        }
+        arms = {"lookup_a", candidateArm, "lookup_b"};
     } else if (paired) {
         arms = {"float_a", "lookup", "float_b"};
     }
+    auto buildHandoffs = [](const auto& graphs, bool lookup) {
+        std::vector<std::array<KvHandoff, 2>> result;
+        for (size_t i = 1; i < graphs.size(); ++i) {
+            result.push_back({
+                KvHandoff(graphs[i - 1]->output("final_keys"), graphs[i]->input("past_keys"), lookup),
+                KvHandoff(graphs[i - 1]->output("final_values"), graphs[i]->input("past_values"), lookup)
+            });
+        }
+        return result;
+    };
     std::array<std::vector<std::array<KvHandoff, 2>>, 2> bridges;
     for (const bool lookup : {false, true}) {
         if (!paired && lookup != (mode == "lookup" || candidatePath)) continue;
-        for (size_t i = 1; i < stages.size(); ++i) {
-            bridges[lookup].push_back({
-                KvHandoff(stages[i - 1]->output("final_keys"), stages[i]->input("past_keys"), lookup),
-                KvHandoff(stages[i - 1]->output("final_values"), stages[i]->input("past_values"), lookup)
-            });
-        }
+        bridges[lookup] = buildHandoffs(stages, lookup);
     }
+    auto candidateHandoffs = buildHandoffs(candidate, true);
 
     const auto cases = prefixes.size() / (2 * kWidth);
     std::ofstream frames(framesPath);
@@ -508,8 +525,10 @@ int run(const char* manifest, const char* prefixesPath, const char* masksPath,
     std::vector<float> codes;
     codes.reserve(kSteps);
     auto measure = [&](int cycle, const std::string& arm, bool capture) {
-        auto& graphs = arm == "fused" ? candidate : stages;
-        auto& handoffs = bridges[arm == "lookup" || arm == "lookup_a" || arm == "lookup_b"];
+        const bool candidateRun = arm == candidateArm;
+        auto& graphs = candidateRun ? candidate : stages;
+        auto& handoffs = candidateRun ? candidateHandoffs :
+            bridges[arm == "lookup" || arm == "lookup_a" || arm == "lookup_b"];
         for (size_t index = 0; index < cases; ++index) {
             const float* prefix = prefixes.data() + index * 2 * kWidth;
             std::array<int, kSteps> frame{};
@@ -564,7 +583,7 @@ int run(const char* manifest, const char* prefixesPath, const char* masksPath,
     }
     if (std::getenv("HTP_INSIGHT_CP_DUMP_BUFFERS")) {
         measure(0, arms.front(), true);
-        if (candidatePath) measure(0, "fused", true);
+        if (candidatePath) measure(0, candidateArm, true);
     }
     frames.close();
     if (!frames) throw std::runtime_error("Could not write frame CSV");
@@ -578,8 +597,8 @@ int main(int argc, char** argv) {
             throw std::runtime_error("Usage: runner manifest prefixes masks embeddings warmup repeats CSV mode [candidate [O]]");
         }
         const std::string mode = argv[8];
-        if ((argc >= 10) != (mode == "fused") ||
-            (mode != "float" && mode != "lookup" && mode != "paired" && mode != "fused")) {
+        const bool hasCandidate = mode == "fused" || mode == "chain";
+        if ((argc >= 10) != hasCandidate || (!hasCandidate && mode != "float" && mode != "lookup" && mode != "paired")) {
             throw std::runtime_error("Unsupported KV handoff mode");
         }
         return run(argv[1], argv[2], argv[3], argv[4], std::stoi(argv[5]), std::stoi(argv[6]), argv[7], mode,

@@ -15,7 +15,8 @@ from htp_insight.android import AndroidRunner, TEMP_PATH
 from htp_insight.core import atomic_write, encode
 from scripts.fuse_qwen3_tts_cp import STEPS, VOCAB, WIDTH
 
-PAIRS = {"paired": ("float_a", "lookup", "float_b"), "fused": ("lookup_a", "fused", "lookup_b")}
+PAIRS = {"paired": ("float_a", "lookup", "float_b"), "fused": ("lookup_a", "fused", "lookup_b"),
+         "chain": ("lookup_a", "candidate_chain", "lookup_b")}
 ADB_INTERRUPTED = ("failed to read copy response: EOF", "no devices/emulators found", "device offline")
 MIN_P50_REDUCTION = 0.05
 
@@ -132,7 +133,10 @@ def main():
     cli.add_argument("--steps", type=int, nargs="+", required=True, help="Number of residual steps in each DLC")
     cli.add_argument("--kv-handoff", choices=("float", "lookup", "paired"), default="float",
                      help="Paired runs rotate reference A/A and lookup A/B on the same resident graphs")
-    cli.add_argument("--candidate", type=Path, help="One fused DLC or prepared context binary")
+    candidates = cli.add_mutually_exclusive_group()
+    candidates.add_argument("--candidate", type=Path, help="One fused DLC or prepared context binary")
+    candidates.add_argument("--candidate-dlcs", type=Path, nargs="+",
+                            help="A second chain of DLCs or contexts matching --steps")
     cli.add_argument("--candidate-opt", type=int, choices=(2, 3), help="Override HTP graph finalization for the candidate")
     cli.add_argument("--baseline-opt", type=int, choices=(2, 3), help="Override HTP graph finalization for baseline graphs")
     cli.add_argument("--candidate-vtcm-mb", type=int, help="Request this many MiB of VTCM for the candidate")
@@ -147,10 +151,13 @@ def main():
     if (len(args.steps) != len(args.dlcs) or any(step < 1 for step in args.steps)
             or sum(args.steps) > STEPS or args.warmup < 0 or args.repeats < 1 or args.timeout < 1):
         cli.error("Provide positive graph lengths totaling up to 15 steps and valid repetition counts")
-    if not all(path.is_file() for path in args.dlcs) or (args.candidate and not args.candidate.is_file()):
-        cli.error("All DLCs must exist")
-    if any(path.suffix.lower() not in {".dlc", ".bin"} for path in args.dlcs):
-        cli.error("Baseline artifacts must be .dlc or .bin")
+    candidate_paths = args.candidate_dlcs or ([args.candidate] if args.candidate else [])
+    if args.candidate_dlcs and len(args.candidate_dlcs) != len(args.steps):
+        cli.error("Provide one candidate artifact per entry in --steps")
+    if not all(path.is_file() for path in [*args.dlcs, *candidate_paths]):
+        cli.error("All graph artifacts must exist")
+    if any(path.suffix.lower() not in {".dlc", ".bin"} for path in [*args.dlcs, *candidate_paths]):
+        cli.error("Graph artifacts must be .dlc or .bin")
     if args.baseline_opt and any(path.suffix.lower() == ".bin" for path in args.dlcs):
         cli.error("--baseline-opt applies to DLCs")
     parameters = {
@@ -158,15 +165,15 @@ def main():
         "CANDIDATE_HVX_THREADS": args.candidate_hvx_threads, "CANDIDATE_PIN_WEIGHTS": int(args.candidate_pin_weights),
     }
     candidate_settings = args.candidate_opt or any(value for name, value in parameters.items() if name.startswith("CANDIDATE"))
-    if not args.candidate and candidate_settings:
-        cli.error("Candidate settings require --candidate")
-    if args.candidate and args.candidate.suffix.lower() not in {".dlc", ".bin"}:
-        cli.error("--candidate requires a .dlc or .bin")
-    if args.candidate and args.candidate.suffix.lower() == ".bin" and candidate_settings:
+    if not candidate_paths and candidate_settings:
+        cli.error("Candidate settings require a candidate")
+    if any(path.suffix.lower() == ".bin" for path in candidate_paths) and candidate_settings:
         cli.error("Candidate preparation flags apply to DLCs")
     if any(value is not None and value < 1 for value in (args.candidate_vtcm_mb, args.candidate_hvx_threads)):
         cli.error("VTCM size and HVX thread count must be positive")
-    mode = "fused" if args.candidate else args.kv_handoff
+    mode = args.kv_handoff
+    if candidate_paths:
+        mode = "chain" if args.candidate_dlcs else "fused"
     args.output.mkdir(parents=True, exist_ok=True)
     case_count = pack_inputs(args)
     native = args.output / "cp-frame-runner"
@@ -181,7 +188,12 @@ def main():
     if not TEMP_PATH.fullmatch(remote):
         raise SystemExit("ADB returned an unexpected directory")
     graphs = [f"graph-{i:02d}{path.suffix.lower()}" for i, path in enumerate(args.dlcs)]
-    candidate_name = f"candidate{args.candidate.suffix.lower()}" if args.candidate else None
+    candidate_names = [f"candidate-{i:02d}{path.suffix.lower()}" for i, path in enumerate(candidate_paths)]
+    if args.candidate:
+        candidate_names = [f"candidate{args.candidate.suffix.lower()}"]
+    elif args.candidate_dlcs:
+        uploaded = {path.resolve(): name for path, name in zip(args.dlcs, graphs)}
+        candidate_names = [uploaded.get(path.resolve(), name) for path, name in zip(candidate_paths, candidate_names)]
     manifest = args.output / "graphs.txt"
     atomic_write(manifest, "".join(f"{steps} {graph}\n" for steps, graph in zip(args.steps, graphs)).encode())
     try:
@@ -191,8 +203,13 @@ def main():
         transfer(runner, ["push", str(args.embeddings), f"{remote}/embedding.raw"])
         for path, name in zip(args.dlcs, graphs):
             transfer(runner, ["push", str(path), f"{remote}/{name}"])
-        if args.candidate:
-            transfer(runner, ["push", str(args.candidate), f"{remote}/{candidate_name}"])
+        for path, name in zip(candidate_paths, candidate_names):
+            if name not in graphs:
+                transfer(runner, ["push", str(path), f"{remote}/{name}"])
+        if args.candidate_dlcs:
+            candidate_manifest = args.output / "candidate-graphs.txt"
+            atomic_write(candidate_manifest, "".join(f"{steps} {name}\n" for steps, name in zip(args.steps, candidate_names)).encode())
+            transfer(runner, ["push", str(candidate_manifest), f"{remote}/{candidate_manifest.name}"])
         runner.shell(["chmod", "755", f"{remote}/{native.name}"])
         command = ["env", f"LD_LIBRARY_PATH={remote}:/vendor/lib64",
                    f"ADSP_LIBRARY_PATH={remote};/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp"]
@@ -202,8 +219,8 @@ def main():
             command.append("HTP_INSIGHT_CP_DUMP_BUFFERS=1")
         command.extend([f"./{native.name}", manifest.name, "prefixes.raw", "masks.raw", "embedding.raw",
                         str(args.warmup), str(args.repeats), "frames.csv", mode])
-        if args.candidate:
-            command.append(candidate_name)
+        if candidate_paths:
+            command.append("candidate-graphs.txt" if args.candidate_dlcs else candidate_names[0])
             if args.candidate_opt:
                 command.append(str(args.candidate_opt))
         runner.shell(["sh", "-c", f"cd {shlex.quote(remote)} && {shlex.join(command)}"],
@@ -225,14 +242,20 @@ def main():
         "graphs": [{"path": str(path), "sha256": digest(path), "steps": steps}
                    for path, steps in zip(args.dlcs, args.steps)],
         "cases": case_count, "repeats": args.repeats, "warmup": args.warmup,
-        "kv_handoff": "lookup" if args.candidate else mode, "timing": timing,
+        "kv_handoff": "lookup" if candidate_paths else mode, "timing": timing,
         "baseline_htp_optimization": args.baseline_opt,
         "acceptance": acceptance(timing, agreement, case_count * args.repeats, mode),
     }
-    if args.candidate:
-        summary["candidate"] = {"path": str(args.candidate), "sha256": digest(args.candidate), "steps": sum(args.steps),
-                                "htp_optimization": args.candidate_opt, "vtcm_mb": args.candidate_vtcm_mb,
-                                "hvx_threads": args.candidate_hvx_threads, "pin_weights": args.candidate_pin_weights}
+    if candidate_paths:
+        config = {"htp_optimization": args.candidate_opt, "vtcm_mb": args.candidate_vtcm_mb,
+                  "hvx_threads": args.candidate_hvx_threads, "pin_weights": args.candidate_pin_weights}
+        if args.candidate_dlcs:
+            summary["candidate_chain"] = {**config, "graphs": [
+                {"path": str(path), "sha256": digest(path), "steps": steps}
+                for path, steps in zip(candidate_paths, args.steps)
+            ]}
+        else:
+            summary["candidate"] = {**config, "path": str(args.candidate), "sha256": digest(args.candidate), "steps": sum(args.steps)}
         summary["exact_frames_vs_lookup_a"] = agreement
         summary["numeric"] = compare_codes(args.output / "frames.csv", mode)
     else:
