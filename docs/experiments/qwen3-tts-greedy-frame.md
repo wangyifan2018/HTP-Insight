@@ -460,15 +460,27 @@ AdaRound 确实带来可测收益(模拟 logits −16%、逐码 3→6;设备 −
 
 在单步解码图上逐组把权重降到 4 位(其余保持 8 位),用同一批留出前缀量 Q/DQ:
 
-### 4 位在设备上无法数值正确(新的直接证据)
+### 4 位权重在 SM6650 上的真正限制:只有卷积有 4 位内核
 
-打包(`--pack_4_bit_weights`)与不打包两条路都做了 DLC 解析:
+把打包版 DLC 拿到设备上重试,logcat 给出明确原因:
 
-| 形式 | DLC 里的权重 | 体积 | 设备 |
-| --- | --- | ---: | --- |
-| 不打包 | `sFxp_8` 容器 + **4 位编码** | 186 MB | 能跑(103 ms),但逐码 2/180 —— 8 位容器配 4 位 scale,数值本身就是错的 |
-| 打包 | **`sFxp_4`**,dims 仍是 [1024,3072] | 131 MB | `createGraphsFromIrGraph failed`,起图就失败 |
+```
+QnnDsp <E> exits with 7004, tensor parameters not supported
+tensorCreateGraphTensor failed: QNN_TENSOR_ERROR_INVALID_TENSOR_PARAM
+```
 
-`qairt-dlc-info` 显示打包版有 555 个 `sFxp_4` 权重(维度没减半),不打包版 `sFxp_4` 计数为 0、但有 555 条 `bitwidth 4` 编码。也就是说:**不打包版的 4 位只是编码层面的,容器还是 8 位,运行时按 8 位读、按 4 位解,数值不可用;打包版才是真 4 位,但 SM6650 的 HTP 起图拒绝它。**
+再查 DSP skel(`libQnnHtpV73Skel.so`)的符号表:
 
-这条结论解释了为什么设备上所有 per-channel 4 位结果都比 CPU Q/DQ 差 1.4–1.5 倍:不是量化算法的问题,而是 DLC 的 4 位表示在设备上没有被正确执行。下一轮唯一有意义的方向是让打包版能起图(怀疑是 QAIRT 要求 4 位张量的维度沿打包轴减半,需要改 DLC 元数据)。
+- `pack_4bit_weights` 的符号全部挂在 **ConvLayer** 上(`ConvLayer.v73.opt.pack_4bit_weights` 等);
+- 与 `FullyConnected` 同时出现的 `4bit` 符号数量为 **0**。
+
+也就是说,QAIRT 2.50.40 在 V73 上只实现了**卷积**的 4 位权重内核,FullyConnected/MatMul 的 4 位根本不被支持。这解释了全部现象:
+
+| 现象 | 解释 |
+| --- | --- |
+| 打包 4 位 `sFxp_4` 起图失败 `INVALID_TENSOR_PARAM` | HTP 没有 FC 的 4 位张量参数 |
+| 不打包 4 位能跑、但逐码 2/180 | 它其实是 8 位容器 + 4 位 scale,数值错误 |
+| 块量化 4 位 finalize 失败 | 同一个缺口(`FullyConnected_w_blk_scale` 无属性) |
+| 所有设备 4 位结果比 CPU Q/DQ 差 1.4–1.5× | 设备侧根本不是真 4 位计算 |
+
+所以 AdaRound-4bit 虽然在 CPU 上把逐码拉到 96–97%,**在这台设备上无法落地**;它的回退方案“分层混合精度”同样依赖 4 位 FC,也被同一个缺口挡住。可交付的仍是 W8A16 分步链(约 195 ms、逐码 1155–1267/1440)与 W8A16 单图(186.4 ms、1267/1440)。
