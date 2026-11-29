@@ -18,6 +18,7 @@ import onnxruntime as ort
 
 FRAME_RATE = 12
 SAMPLE_RATE = 24000
+args_post_process = [True]
 
 
 def silu(x):
@@ -138,12 +139,32 @@ def build_w4_cp(source, target, bits=4):
     return target
 
 
+def post_process(wav, target_rms=0.10, noise_floor=0.01, knee=0.80, trim_db=35.0):
+    """Match the reference pipeline: trim silence, normalise voiced RMS, soft-knee limit."""
+    wav = np.asarray(wav, np.float32).copy()
+    peak = float(np.max(np.abs(wav))) if wav.size else 0.0
+    if peak > 0:
+        floor = peak * 10 ** (-trim_db / 20)
+        loud = np.flatnonzero(np.abs(wav) > floor)
+        if loud.size:
+            wav = wav[loud[0]:loud[-1] + 1]
+    voiced = wav[np.abs(wav) > noise_floor]
+    if voiced.size:
+        rms = float(np.sqrt(np.mean(voiced ** 2)))
+        if rms > 1e-8:
+            wav = wav * (target_rms / rms)
+    mask = np.abs(wav) > knee
+    wav[mask] = np.sign(wav[mask]) * (knee + (1 - knee) * np.tanh((np.abs(wav[mask]) - knee) / (1 - knee)))
+    return wav
+
+
 def write_wav(path, samples, rate=SAMPLE_RATE):
     path.parent.mkdir(parents=True, exist_ok=True)
     samples = np.asarray(samples, np.float32)
-    peak = float(np.max(np.abs(samples))) if samples.size else 0.0
-    if peak > 0:
-        samples = samples / peak * 0.9
+    if not args_post_process[0]:
+        peak = float(np.max(np.abs(samples))) if samples.size else 0.0
+        if peak > 0:
+            samples = samples / peak * 0.9
     pcm = np.clip(samples, -1, 1)
     with wave.open(str(path), "wb") as handle:
         handle.setnchannels(1)
@@ -163,6 +184,7 @@ def main():
     parser.add_argument("--speaker", type=Path, help="Optional [1024] speaker embedding .npy")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--dump-codes", type=Path, help="Optional NPZ with the per-frame codes")
+    parser.add_argument("--raw", action="store_true", help="Skip the reference post-processing")
     parser.add_argument("--save-teacher", type=Path, help="NPZ of per-frame CP inputs and FP32 codes")
     parser.add_argument("--teacher", type=Path, help="Replay the CP on a saved teacher trajectory")
     args = parser.parse_args()
@@ -232,6 +254,8 @@ def main():
             teacher_codes.append(tokens.copy())
         stacked = np.stack(teacher_codes, 0)
         waveform = vocoder.run(["waveform"], {"codes": stacked.T[None].astype(np.int64)})[0][0, 0]
+        args_post_process[0] = not args.raw
+        waveform = post_process(waveform) if not args.raw else waveform
         write_wav(args.out, waveform)
         if args.dump_codes:
             np.savez(args.dump_codes, codes=stacked)
@@ -298,6 +322,8 @@ def main():
         raise SystemExit("The Talker produced no frames")
     stacked = np.stack(codes, 0)
     waveform = vocoder.run(["waveform"], {"codes": stacked.T[None].astype(np.int64)})[0][0, 0]
+    args_post_process[0] = not args.raw
+    waveform = post_process(waveform) if not args.raw else waveform
     write_wav(args.out, waveform)
     if args.save_teacher:
         np.savez(args.save_teacher, hidden=np.stack(teacher_hidden), g0=np.array(teacher_g0),
