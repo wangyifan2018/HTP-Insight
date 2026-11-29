@@ -190,6 +190,21 @@ Android 端生成 Context 时，针对当前图启用权重 DLBC 收到 `dlbc we
 
 十五步离线 O3 的 Add 候选在同一批 32 条前缀上完成同进程对照。两组分步 A/A 的 p50 分别是 196.289 和 195.497 ms，p95 分别是 202.535 和 202.862 ms。单图 p50/p95 为 **182.932/186.284 ms**。相对分步 A 的 p50 降 **6.80%**，A/A 波动 **0.40%**，p95 低 **16.251 ms**。前两个 codebook 仍全对，第 3 步由 Clip 的 90/96 提升到 93/96。整帧从 Clip 的 69/96 变为 **72/96**，合计 **1,308/1,440** 个 code。自然文本全对条数从 17/20 变为 **16/20**。两种单图各自对比分步均通过性能门槛，后续用逐元素一致的重定标覆盖 Clip 和 Add 暴露的边界条件。 [整帧 A16 Add 真机回执](../../runs/qwen3-tts-0.6b/htp-boundary-replay/add-bridge-full-device/summary.json) · [首次分歧变化](../../runs/qwen3-tts-0.6b/htp-boundary-replay/add-bridge-full-device/divergence-vs-clip.json)
 
+### 十五次 A16W4 分步与 A16W8 单图
+
+沿用十五份分步 ONNX、A16 编码、宿主 embedding 和整数 KV 交接。用 1.0.0 编码将权重换成逐通道有符号 4 位，保持转换器的非打包存储选项。共享权重的 scale 按 `max(-min/8, max/7)` 重算，并与之前五步图的 AIMET 原生 4 位编码核对。保留的 A16 边界编码与现有分步基线相同。 [编码生成与转换清单](../../runs/qwen3-tts-0.6b/htp-w4-split-comparison/conversions.tsv)
+
+15 个 W4 分步图与原有 Add O3 W8 单图在同一进程常驻。三臂为 W4 A/A 和 W8 单图，各用相同 32 条前缀暖机一遍，再测三轮。两条路线的 greedy code 均与上一份分步 W8 真机回执核对，并校验了输入哈希、重复次数及单图 Context 哈希。两个分步版本在真机报告的 94 个原生输入与输出量化编码逐项相同。FP32 未参与本次精度验收。
+
+| 路线 | 整帧 p50 / p95 | 与 W8 分步逐码一致 | 整帧全对 | 三次均全对的自然文本 |
+| --- | ---: | ---: | ---: | ---: |
+| A16W8 十五次分步，独立参考运行 | 196.289 / 202.535 ms | 1,440/1,440 | 96/96 | 20/20 |
+| A16W8 十五步单图 | 175.498 / 179.029 ms | 1,308/1,440 | 72/96 | 16/20 |
+| A16W4 十五次分步 A | 109.094 / 112.365 ms | 225/1,440 | 0/96 | 0/20 |
+| A16W4 十五次分步 B | 109.008 / 112.155 ms | 225/1,440 | 0/96 | 0/20 |
+
+同进程下，W4 分步的 p50 比 W8 单图低 **37.8%**，W4 A/A 波动 **0.08%**，两臂的输出 96/96 帧一致。W4 与分步 W8 在第一个 codebook 就有 **42/96** 次分歧。W4 分步的 `graphExecute` p50 为 105.319 ms，单图为 175.295 ms，Host p50 则分别为 3.666 和 0.183 ms。当前的严格逐码目标仍由 W8 单图路线推进，优先修复图内 KV 重定标。 [配对计时与逐码结果](../../runs/qwen3-tts-0.6b/htp-w4-split-comparison/comparison.json) · [真机逐帧记录](../../runs/qwen3-tts-0.6b/htp-w4-split-comparison/paired-device/frames.csv) · [分步 W8 精度基线](../../runs/qwen3-tts-0.6b/htp-boundary-replay/add-bridge-full-device/summary.json)
+
 ### 复跑
 
 用同一模型版本和残差 embedding，复用历史 W8A16 prefill 和第一个单 token CP 步。剩余 DLC 可从以下单步 ONNX 导出。 `work` 中准备原实验的 `calibration.npy`、`holdouts.npy` 和逐层加性 `attention-mask.npy`。
