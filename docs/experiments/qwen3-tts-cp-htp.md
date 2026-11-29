@@ -110,6 +110,54 @@ Wall p50 下降 **33.9%**，超过 **0.15%** 的 A/A 差值。Wall p95 比两个
 
 补采前两步的 Optrace，三臂使用同版本 SDK 和默认 finalize。Viewer 在三份 Trace 中为每个已归因的权重 DMA ID 各记录两次。按每次执行等价计数，分步 prefill 有 341 次、单 token 步有 349 次，总计 **690 次**。两步 batched GQA 合图有 **718 次**。这组证据覆盖首帧的前两步和特定编译配置。事件计数与实际传输字节、关键路径等待分别处理。 [两步 DMA 计数与证据位置](../../runs/qwen3-tts-0.6b/htp-unrolled-match/memory-optrace/dma-recurrence.json)
 
+## 优先验证性能的编译筛选
+
+QAIRT 的 SM6650 Runtime 能力查询返回 Hexagon V73、一个核心、**2 MiB VTCM**，通用 DLBC 能力标志为 true。沿用前两步真实 Optrace，带 `weights_to_vtcm` 名称的事件累加约占 batched GQA 两步图已归类 Dominant Path Cycles 的一半。占比描述该次 Trace 的周期统计。 [设备能力原始输出](../../runs/qwen3-tts-0.6b/htp-speed-priority/capabilities.log) · [两步原始 Optrace](../../runs/qwen3-tts-0.6b/htp-unrolled-match/memory-optrace/batched-prefix/result/trace.json)
+
+两步筛选用常驻的 **同一两步单图 O3** 作为 A/A 对照，用于检测候选改动能否提升现有单图。每个版本各跑 48 次。缩短 128 元素 Q/K 归约时，1024 元素的 RMSNorm 继续分块。
+
+| 两步 O3 探针 | 对照 A p50 | 候选 p50 | 对照 B p50 | 与对照 A 逐帧一致 |
+| --- | ---: | ---: | ---: | ---: |
+| 紧凑 Q/K 归约 | 25.624 ms | 25.615 ms | 25.513 ms | 48/48 |
+| 权重常驻 | 25.750 ms | 26.156 ms | 26.006 ms | 48/48 |
+| 请求 4 个 HVX 线程 | 25.716 ms | 25.500 ms | 25.482 ms | 48/48 |
+| 显式配置 2 MiB VTCM | 25.532 ms | 25.478 ms | 25.500 ms | 48/48 |
+
+四项都未取得同时通过 A/A 波动与 p95 检查的改善。紧凑归约继续编成十五步单图，共替换 150 个短归约。同进程、同 32 个输入的 3 轮真机比较中，15 次分步 p50/p95 为 **195.348/202.215 ms**，候选 p50/p95 为 **186.758/189.886 ms**，逐码全对 65/96 帧。上一轮 batched GQA + O3 候选的 p50 为 185.012 ms、72/96 帧全对。 [十五步紧凑归约回执](../../runs/qwen3-tts-0.6b/htp-speed-priority/full-compact-paired/summary.json)
+
+Android 端生成 Context 时，针对当前图启用权重 DLBC 收到 `dlbc weights unsupported`，开启与关闭后的二进制尺寸相同。x86 Linux 侧生成了 O3 默认、DLBC 和 P 点 Context，在 Android 同进程用默认 x86 O3 为对照。四项在 72 次执行中均逐码相同，暂无可信的两步加速。
+
+| x86 离线准备 | 对照 A p50 | 候选 p50 | 对照 B p50 |
+| --- | ---: | ---: | ---: |
+| 权重 DLBC | 25.256 ms | 25.668 ms | 25.178 ms |
+| P=1 | 25.575 ms | 25.688 ms | 25.288 ms |
+| P=3 | 25.598 ms | 25.692 ms | 25.576 ms |
+| P=13 | 25.481 ms | 25.659 ms | 25.519 ms |
+
+准备时记录设备 SoC ID 74、V73 和 2 MiB VTCM。Android runner 可直接接收独立生成的 `.bin` 为对照或候选，Context 的编译选项在准备时确定。 [Android DLBC 准备日志](../../runs/qwen3-tts-0.6b/htp-speed-priority/offline-dlbc/dlbc-prepare.log) · [x86 DLBC 回执](../../runs/qwen3-tts-0.6b/htp-speed-priority/x86-dlbc-paired/summary.json) · [x86 P=13 回执](../../runs/qwen3-tts-0.6b/htp-speed-priority/x86-p13-paired/summary.json) · [Qualcomm P 点说明](https://docs.qualcomm.com/nav/home/htp_auto_optimization.html?product=924033590759186372)
+
+全十五步使用 x86 默认 O3 的两个对照 p50 分别是 **183.737 ms** 和 **183.861 ms**。只改变编译策略的 P=13 候选为 **185.238 ms**，与默认 O3 的 **96/96** 帧完全一致。选默认 O3 进入与现有十五次分步的比较。 [全十五步 x86 编译策略对照](../../runs/qwen3-tts-0.6b/htp-speed-priority/full-p13-vs-x86-default/summary.json)
+
+### 十五步离线 O3 对比分步
+
+在同一 Android 进程中运行 15 次分步 W8A16 加整数 KV 交接，以及用 x86 编译后在 HTP 执行的 batched GQA 单图 W8A16。两者均常驻，每个实验臂运行相同的 32 条 Talker 实际输出前缀，每条测量 3 次。12 条使用合成 codec prompt，20 条使用自然文本和固定零 speaker embedding。
+
+| 同进程运行 | 整帧 p50 / p95 | `graphExecute` p50 | Host p50 | 与分步 A 逐帧一致 |
+| --- | ---: | ---: | ---: | ---: |
+| 十五次分步 A | 194.779 / 201.050 ms | 191.281 ms | 3.660 ms | 96/96 |
+| 十五步离线 O3 单图 | 186.446 / 189.558 ms | 186.263 ms | 0.183 ms | 70/96 |
+| 十五次分步 B | 194.590 / 201.469 ms | 190.553 ms | 3.587 ms | 96/96 |
+
+单图整帧 p50 下降 **4.28%**，高于 **0.10%** 的 A/A 波动，p95 比 A 少 **11.492 ms**。Host p50 少 **3.477 ms**，覆盖运行器计时的张量交接和调度。`graphExecute` p50 少 **5.018 ms**，其中包括 QNN 调用边界。各列独立取百分位。权重 DMA 次数和搬运字节需要 Trace 或计数器独立确认。 [同进程原始计时及 code](../../runs/qwen3-tts-0.6b/htp-speed-priority/full-x86-vs-split-resilient/frames.csv) · [A/A 与 A/B 回执](../../runs/qwen3-tts-0.6b/htp-speed-priority/full-x86-vs-split-resilient/summary.json)
+
+与分步 W8A16 一致的 code 为 **1267/1440**。在全部 3 次重复都一致的定义下，22/32 条前缀通过，其中自然文本 15/20 条。分步 A/A 96/96 帧一致。单图对同一输入重复运行时有两条前缀的结果发生变化，精度诊断需保留每次的 code。沿用逐帧一致的验收标准，FP32 供定位使用。上一轮 Android 在线 batched GQA O3 在其同进程对照中保留为最佳结果，p50 下降 **5.29%**，72/96 帧全对。 [在线 O3 回执](../../runs/qwen3-tts-0.6b/htp-unrolled-match/full-batched-o3/summary.json)
+
+### 十五步单图的权重等待
+
+重新编译 `batched_all` O3，并用编译时生成的同一份 schematic 解码 SM6650 Optrace。输入是自然文本留出集合的第一条。Runtrace 记录三次图执行，带 `Start Cycle` 的逐算子事件都对应第一次执行。对该次 Chrometrace 中 `ph=X` 且 `Dominant Path Cycles` 为正的事件累加，`weights_to_vtcm` 中标为 `dma_wait` 的事件占 **41.1%**，标为 `dma` 的事件占 **1.6%**。共记录 4,533 条该名称下的 `dma` 事件，以及 2,629 条 `dma_wait`。分步全帧的 DMA 字节数还缺同口径采集。 [设备原始 Profile](../../runs/qwen3-tts-0.6b/htp-speed-priority/full-optrace/raw-before-viewer/qnn-profiling-data_0.log) · [匹配 schematic](../../runs/qwen3-tts-0.6b/htp-speed-priority/x86-full/optrace/batched_all_schematic.bin) · [计数回执](../../runs/qwen3-tts-0.6b/htp-speed-priority/full-optrace/host-decode/summary.json)
+
+按 QNN 源节点归属，FFN 的 `down_proj` 与 `gate_proj` 合计占权重 DMA 等待周期的约 **68.6%**。归属 `prefill` 的权重等待从整帧开头持续到末尾，后续定位时用 `Start Cycle` 对齐真实执行位置。可以优先试验保持各通道 W8 编码和分支 A16 量化边界的 gate/up 合并投影，在全帧 Optrace 中验证等待是否缩短。该假设需要用同进程分步 W8A16 A/A 与 A/B 验证，并检查自然文本的 greedy code。
+
 ### 复跑
 
 用同一模型版本和残差 embedding，复用历史 W8A16 prefill 和第一个单 token CP 步。剩余 DLC 可从以下单步 ONNX 导出。 `work` 中准备原实验的 `calibration.npy`、`holdouts.npy` 和逐层加性 `attention-mask.npy`。
@@ -162,3 +210,27 @@ done
 ```
 
 将生成的 ONNX 与 encodings 用前述 QAIRT 转换参数编成 DLC，将其作为单图候选提交给 Android runner。
+
+短归约候选在重新转换前运行 `.venv/bin/python -m scripts.compact_qwen_cp_head_norms --source "$fused_onnx" --target "$compact_onnx" --feeds "$fused_feeds"`，再用源图的 encodings 转换。两份 DLC 的 O3 对照可显式指定 `--baseline-opt 3 --candidate-opt 3`。
+
+在 x86 Linux 上用 QAIRT 2.50.40 准备离线 Context。先用 `qnn-dlc-info` 核对 DLC 内图名。以下参数对应本次 `batched_all` 图与 SM6650 设备。将 `model.bin` 作为 Android 对照的 `--candidate` 参数。采集 Optrace 时，在同一条编译命令加 `--profiling_option optrace`，保留同时生成的 schematic 并使用对应的 profiling Context。
+
+```bash
+hostlib="$QAIRT_SDK_ROOT/lib/x86_64-linux-clang"
+out="$PWD/runs/qwen3-tts-0.6b/htp-speed-priority/x86-full/default"
+mkdir -p "$out"
+cat > "$out/htp.json" <<'JSON'
+{"graphs":[{"graph_names":["batched_all"],"O":3,"vtcm_mb":2}],
+ "devices":[{"device_id":0,"soc_id":74,"dsp_arch":"v73","pd_session":"unsigned"}]}
+JSON
+cat > "$out/backend.json" <<JSON
+{"backend_extensions":{
+  "shared_library_path":"$hostlib/libQnnHtpNetRunExtensions.so",
+  "config_file_path":"$out/htp.json"}}
+JSON
+LD_LIBRARY_PATH="$hostlib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+  "$QAIRT_SDK_ROOT/bin/x86_64-linux-clang/qnn-context-binary-generator" \
+  --model "$hostlib/libQnnModelDlc.so" --dlc_path "$fused_dlc" \
+  --backend "$hostlib/libQnnHtp.so" --config_file "$out/backend.json" \
+  --output_dir "$out" --binary_file model
+```
