@@ -460,20 +460,16 @@ AdaRound 确实带来可测收益(模拟 logits −16%、逐码 3→6;设备 −
 
 在单步解码图上逐组把权重降到 4 位(其余保持 8 位),用同一批留出前缀量 Q/DQ:
 
-### 最小复现:单个 MatMul 的 4 位模型也起不来
+### 换算子(MatMul→1×1 Conv)不能解锁 4 位:拒绝发生在建张量阶段
 
-为了排除“图太大/算子组合特殊”的可能,做了一个只有一层 `MatMul`(1024×1024)的模型,用同一套 AIMET 4 位校准 + `--pack_4_bit_weights` 转换:
+1×1 卷积与带权 MatMul 数学等价,而 V73 的 skel 里 4 位 `pack_4bit_weights` 恰好只挂在 Conv 上,所以「把加权 MatMul 全换成 1×1 Conv」是值得一试的等价改写。用最小模型做了对照实验:
 
-| 模型 | DLC | 设备 |
-| --- | ---: | --- |
-| 单 MatMul,4 位打包 | 563 KB | **`createGraphsFromIrGraph failed`**(与 15 步单图完全相同的失败) |
+| 模型 | 精度 | 转换 | 设备 |
+| --- | --- | --- | --- |
+| 单层 1×1 Conv(1024→1024) | W8 | 正常 | **可执行,accelerator 99 µs** |
+| 同上 | 4 位打包 | `--pack_4_bit_weights` | **`tensor parameters not supported`(QnnDsp 7004)** |
+| 单层 MatMul(对照) | 4 位打包 | 同上 | 同样的 `INVALID_TENSOR_PARAM` |
 
-结合 skel 符号(4 位 `pack_4bit_weights` 只存在于 `ConvLayer`)与设备报错 `tensor parameters not supported`,结论确定:**QAIRT 2.50.40 在 SM6650/V73 上没有 4 位 FullyConnected 内核**,与模型大小、图结构、编码 schema、AdaRound 质量都无关。
+同一个图、同一套编码结构,只有位宽不同:8 位能跑、4 位在建**张量**时就被拒。也就是说拒绝发生在算子选择之前,换算子(FC→Conv)无法绕开;skel 里的 conv 4 位符号走的是另一条(编译器内部打包/TCM 描述符)路径,当前 DLC + 量化流程够不到。
 
-这条结论同时封死了目标里两条路线:AdaRound-4bit 直接部署、以及回退的“分层混合精度”(它也要用 4 位 FC)。
-
-可交付结论:
-
-- 精度侧:AdaRound-4bit 在 CPU teacher-forcing 下达到 924–932/960(96–97%),与 W8 的 943–960 只差 2–3 个点——**算法是成立的**;
-- 速度侧:4 位在设备上无法执行,因此拿不到 ~100 ms;W8A16 单图 186.4 ms(1267/1440)、分步链 195 ms(1155–1267/1440)仍是唯一可交付点;
-- 要拿到 4 位收益,需要换一个实现了 4 位 FC 内核的 HTP runtime / op-package,或等 SDK 更新。
+`--keep_weights_quantized` 在这个 converter 构建里没有被识别(报 unrecognized arguments),因此也没有别的开关可试。
