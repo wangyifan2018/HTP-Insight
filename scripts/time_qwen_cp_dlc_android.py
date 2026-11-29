@@ -58,6 +58,7 @@ def main():
     parser.add_argument("--outputs", nargs="*", default=[], help="Output tensors to read back")
     parser.add_argument("--expect", type=Path, help="NPZ of expected outputs, indexed per inference")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--perf", help="qnn-net-run --perf_profile value")
     parser.add_argument("--timeout", type=int, default=180, help="Seconds allowed for the on-device run")
     args = parser.parse_args()
     if bool(args.feeds) == bool(args.inputs):
@@ -105,6 +106,7 @@ def main():
         prefix = f"cd {shlex.quote(remote)} && "
         command = [*env, "./qnn-net-run", "--model", "./libQnnModelDlc.so", "--dlc_path", args.dlc.name,
                    "--backend", "./libQnnHtp.so", "--input_list", "input-list.txt", "--output_dir", "result",
+                   *(["--perf_profile", args.perf] if args.perf else []),
                    "--num_inferences", str(len(lines)), "--keep_num_outputs", str(len(lines)),
                    "--output_data_type", "float_only", "--profiling_level", "basic", "--log_level", "error"]
         runner.adb(["shell", prefix + shlex.join(command)], args.output / "device.log")

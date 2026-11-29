@@ -34,6 +34,8 @@ def main():
     parser.add_argument("--inferences", type=int, default=6)
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--perf-a", help="qnn-net-run --perf_profile value for arm a")
+    parser.add_argument("--perf-b", help="qnn-net-run --perf_profile value for arm b")
     parser.add_argument("--htp-a", type=Path, help="HTP graph config JSON for arm a (vtcm_mb, O level)")
     parser.add_argument("--htp-b", type=Path, help="HTP graph config JSON for arm b")
     args = parser.parse_args()
@@ -92,9 +94,12 @@ def main():
         for round_index in range(args.rounds):
             # Alternate the order every round so a monotonic thermal drift hits both arms.
             order = arms if round_index % 2 == 0 else list(reversed(arms))
-            for label, dlc in order:
+            perf = {"a": args.perf_a, "b": args.perf_b}
+        for label, dlc in order:
                 out = f"r{round_index}{label}"
                 extra = f"--config_file {configs[label]} " if label in configs else ""
+                if perf.get(label):
+                    extra += f"--perf_profile {perf[label]} "
                 steps.append(
                     f"mkdir -p {out} && ./qnn-net-run --model ./libQnnModelDlc.so --dlc_path {shlex.quote(dlc)} {extra}"
                     f"--backend ./libQnnHtp.so --input_list input-list.txt --output_dir {out} "
