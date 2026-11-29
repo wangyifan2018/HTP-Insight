@@ -460,14 +460,24 @@ AdaRound 确实带来可测收益(模拟 logits −16%、逐码 3→6;设备 −
 
 在单步解码图上逐组把权重降到 4 位(其余保持 8 位),用同一批留出前缀量 Q/DQ:
 
-### Conv2D(kernel>1)也救不了:4 位张量本身不被接受
+### 网络调研与 HTP 目标是否影响 4 位
 
-接着试了真正的 2D 卷积(不是会被编译器折叠成 GEMV 的 1×1):
+查到两条关键资料:
 
-| 模型 | 权重 | 精度 | 设备 |
-| --- | --- | --- | --- |
-| Conv2D 3×3,[1,1024,8,8] | [1024,1024,3,3] | 4 位打包 | `tensorCreateGraphTensor failed`(QnnDsp 7004) |
-| Conv2D 1×2,[1,512,1,2](等价 1024→1024 MatMul) | [1024,512,1,2] | 4 位打包 | 同上 |
-| Conv2D 1×1(对照) | [1024,1024,1,1] | 8 位 | 可执行(99 µs) |
+- ExecuTorch 的 QNN 量化指南:方案表里 `use_16a4w`(16 位激活 + 4 位每通道权重)标注 **min arch V68**,`use_16a4w_block`(LPBQ 块量化)标注 **min arch V73**,并建议 V73+ 用 `16a4w_block, group_size=32`;
+- Qualcomm 支持论坛有一帖 **“Qnn FullyConnected not support LPBQ”**(QNN 2.41),与我们在 FC 上遇到的 `FullyConnected_w_blk_scale` 无属性一致。
 
-三种卷积形状(1×1、1×2、3×3)配 4 位全部在**建张量**阶段被拒,错误与 4 位 FullyConnected 完全相同。结论:**这台设备/这个 QAIRT 构建不接受 4 位张量**,与算子形态无关;skel 里 Conv 的 `pack_4bit_weights` 属于编译器内部的打包路径,DLC 这条路够不到。等价换算子(FC→Conv、1×1→3×3)都无法绕过。
+同时“Linear 转 Conv2d”确实是业界做法,但那篇详细的中文实践是 **Apple ANE**(ANE 上 Linear 结果错误、必须换 Conv2d),不是 QNN。
+
+于是按 HTP 目标重试(排除“转换时没声明后端”这个变量):
+
+| 转换参数 | 结果 |
+| --- | --- |
+| `--target_backend HTP --target_soc_model SM6650` | 转换器报 **SOC model SM6650 is not supported** |
+| `--target_backend HTP --target_soc_model SM8550`(同为 V73) | 同上,**SM8550 也不在支持列表** |
+| `--target_backend HTP --target_soc_model SM8650`(V75) | 转换成功,但设备仍是 `QnnDsp 7004 / INVALID_TENSOR_PARAM` |
+| 默认目标(之前的全部实验) | 同样的 7004 |
+
+进一步用 SDK 自带的 `backend_info.is_soc_model_supported` 探测:`SM8650 True`、`SM8750 True`、**`SM8550 False`、`SM6650 False`**。也就是说这个 QAIRT 2.50.40 构建的后端感知只覆盖 V75/V79 级别,根本没有把 V73 的机型列进去——这与 ExecuTorch 文档写的「V73+ 支持 16a4w_block」不一致,属于 SDK 构建/版本的差异。
+
+结论:4 位不可用不是算子选择问题(FC/1×1/1×2/3×3 Conv 全试过),而是**这个 SDK 构建在 V73 上没有把 4 位张量路径打开**;换个明确支持 V73 4 位的 QAIRT 版本才是正解。
