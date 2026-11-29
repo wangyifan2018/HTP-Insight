@@ -450,7 +450,8 @@ struct Stage {
 int run(const char* manifest, const char* prefixesPath, const char* masksPath,
         const char* embeddingsPath, int warmup, int repeats, const char* framesPath, const std::string& mode,
         const char* candidatePath, int optimizationLevel) {
-    auto prefixes = readFloats(prefixesPath);
+    const bool stream = mode == "stream";
+    const auto prefixes = stream ? std::vector<float>{} : readFloats(prefixesPath);
     auto masks = readFloats(masksPath);
     auto embeddings = readFloats(embeddingsPath);
     if (prefixes.size() % (2 * kWidth) || masks.size() != 20 ||
@@ -479,6 +480,7 @@ int run(const char* manifest, const char* prefixesPath, const char* masksPath,
     };
     size_t total = 0;
     auto stages = loadStages(manifest, baselineOptions, total);
+    if (stream && total != kSteps) throw std::runtime_error("Streaming requires all 15 steps");
     const bool paired = mode == "paired";
     const std::string candidateArm = mode == "chain" ? "candidate_chain" : "fused";
     std::vector<std::unique_ptr<Stage>> candidate;
@@ -513,17 +515,74 @@ int run(const char* manifest, const char* prefixesPath, const char* masksPath,
     };
     std::array<std::vector<std::array<KvHandoff, 2>>, 2> bridges;
     for (const bool lookup : {false, true}) {
-        if (!paired && lookup != (mode == "lookup" || candidatePath)) continue;
+        if (!paired && lookup != (mode == "lookup" || stream || candidatePath)) continue;
         bridges[lookup] = buildHandoffs(stages, lookup);
     }
     auto candidateHandoffs = buildHandoffs(candidate, true);
+
+    struct Frame {
+        std::array<int, kSteps> codes{};
+        std::array<double, kSteps> executeByStage{};
+        double executeMicros = 0;
+        double wallMicros = 0;
+    };
+    std::vector<float> codes;
+    codes.reserve(kSteps);
+    auto executeFrame = [&](const float* prefix, auto& graphs, auto& handoffs, const std::string& capturePath) {
+        Frame result;
+        auto& frame = result.codes;
+        auto& executes = result.executeByStage;
+        auto start = Clock::now();
+        size_t step = 0;
+        for (size_t stageIndex = 0; stageIndex < graphs.size(); ++stageIndex) {
+            auto& stage = *graphs[stageIndex];
+            if (step == 0) {
+                stage.input("prefix_token_0").write(prefix, kWidth);
+                stage.input("prefix_token_1").write(prefix + kWidth, kWidth);
+                for (size_t layer = 0; layer < 5; ++layer) {
+                    stage.input("attention_mask_" + std::to_string(layer)).write(masks.data() + layer * 4, 4);
+                }
+            } else {
+                const size_t table = ((step - 1) * kVocab + frame[step - 1]) * kWidth;
+                stage.input("previous_embedding").write(embeddings.data() + table, kWidth);
+                for (auto& handoff : handoffs[stageIndex - 1]) handoff.copy();
+            }
+            executes[stageIndex] = stage.execute();
+            result.executeMicros += executes[stageIndex];
+            if (!capturePath.empty()) {
+                const auto file = capturePath + "-stage" + std::to_string(stageIndex) + "-";
+                Stage::dump(file + "input-", stage.inputBuffers);
+                Stage::dump(file + "output-", stage.outputBuffers);
+            }
+            stage.output("codes").read(codes);
+            if (codes.size() != stage.steps) throw std::runtime_error("Wrong number of output codes");
+            for (float code : codes) {
+                if (!(code >= 0 && code < kVocab && code == std::floor(code))) {
+                    throw std::runtime_error("Invalid greedy code");
+                }
+                frame[step++] = static_cast<int>(code);
+            }
+        }
+        result.wallMicros = micros(Clock::now() - start);
+        return result;
+    };
+    if (stream) {
+        std::cout << "READY\n" << std::flush;
+        std::array<float, 2 * kWidth> prefix{};
+        while (std::cin.read(reinterpret_cast<char*>(prefix.data()), sizeof(prefix))) {
+            const auto result = executeFrame(prefix.data(), stages, bridges[true], {});
+            for (size_t i = 0; i < total; ++i) std::cout << (i ? " " : "") << result.codes[i];
+            std::cout << '\n' << std::flush;
+            if (!std::cout) throw std::runtime_error("Could not write streaming codes");
+        }
+        if (!std::cin.eof() || std::cin.gcount()) throw std::runtime_error("Incomplete streaming CP prefix");
+        return 0;
+    }
 
     const auto cases = prefixes.size() / (2 * kWidth);
     std::ofstream frames(framesPath);
     if (!frames) throw std::runtime_error("Could not open frame CSV");
     frames << "cycle,arm,case,wall_us,execute_us,host_us,codes,step_execute_us\n";
-    std::vector<float> codes;
-    codes.reserve(kSteps);
     auto measure = [&](int cycle, const std::string& arm, bool capture) {
         const bool candidateRun = arm == candidateArm;
         auto& graphs = candidateRun ? candidate : stages;
@@ -531,48 +590,14 @@ int run(const char* manifest, const char* prefixesPath, const char* masksPath,
             bridges[arm == "lookup" || arm == "lookup_a" || arm == "lookup_b"];
         for (size_t index = 0; index < cases; ++index) {
             const float* prefix = prefixes.data() + index * 2 * kWidth;
-            std::array<int, kSteps> frame{};
-            std::array<double, kSteps> executes{};
-            double executeMicros = 0;
-            auto start = Clock::now();
-            size_t step = 0;
-            for (size_t stageIndex = 0; stageIndex < graphs.size(); ++stageIndex) {
-                auto& stage = *graphs[stageIndex];
-                if (step == 0) {
-                    stage.input("prefix_token_0").write(prefix, kWidth);
-                    stage.input("prefix_token_1").write(prefix + kWidth, kWidth);
-                    for (size_t layer = 0; layer < 5; ++layer) {
-                        stage.input("attention_mask_" + std::to_string(layer)).write(masks.data() + layer * 4, 4);
-                    }
-                } else {
-                    const size_t table = ((step - 1) * kVocab + frame[step - 1]) * kWidth;
-                    stage.input("previous_embedding").write(embeddings.data() + table, kWidth);
-                    for (auto& handoff : handoffs[stageIndex - 1]) handoff.copy();
-                }
-                executes[stageIndex] = stage.execute();
-                executeMicros += executes[stageIndex];
-                if (capture) {
-                    const auto file = "buffers/" + arm + "-case" + std::to_string(index) +
-                                      "-stage" + std::to_string(stageIndex) + "-";
-                    Stage::dump(file + "input-", stage.inputBuffers);
-                    Stage::dump(file + "output-", stage.outputBuffers);
-                }
-                stage.output("codes").read(codes);
-                if (codes.size() != stage.steps) throw std::runtime_error("Wrong number of output codes");
-                for (float code : codes) {
-                    if (!(code >= 0 && code < kVocab && code == std::floor(code))) {
-                        throw std::runtime_error("Invalid greedy code");
-                    }
-                    frame[step++] = static_cast<int>(code);
-                }
-            }
-            auto wall = micros(Clock::now() - start);
+            const auto capturePath = capture ? "buffers/" + arm + "-case" + std::to_string(index) : "";
+            const auto result = executeFrame(prefix, graphs, handoffs, capturePath);
             if (cycle < 0 || capture) continue;
-            frames << cycle << ',' << arm << ',' << index << ',' << wall << ',' << executeMicros << ','
-                   << wall - executeMicros << ',';
-            for (size_t i = 0; i < total; ++i) frames << (i ? " " : "") << frame[i];
+            frames << cycle << ',' << arm << ',' << index << ',' << result.wallMicros << ',' << result.executeMicros << ','
+                   << result.wallMicros - result.executeMicros << ',';
+            for (size_t i = 0; i < total; ++i) frames << (i ? " " : "") << result.codes[i];
             frames << ',';
-            for (size_t i = 0; i < graphs.size(); ++i) frames << (i ? " " : "") << executes[i];
+            for (size_t i = 0; i < graphs.size(); ++i) frames << (i ? " " : "") << result.executeByStage[i];
             frames << '\n';
         }
     };
@@ -598,7 +623,7 @@ int main(int argc, char** argv) {
         }
         const std::string mode = argv[8];
         const bool hasCandidate = mode == "fused" || mode == "chain";
-        if ((argc >= 10) != hasCandidate || (!hasCandidate && mode != "float" && mode != "lookup" && mode != "paired")) {
+        if ((argc >= 10) != hasCandidate || (!hasCandidate && mode != "float" && mode != "lookup" && mode != "paired" && mode != "stream")) {
             throw std::runtime_error("Unsupported KV handoff mode");
         }
         return run(argv[1], argv[2], argv[3], argv[4], std::stoi(argv[5]), std::stoi(argv[6]), argv[7], mode,

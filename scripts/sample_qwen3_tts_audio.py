@@ -173,12 +173,35 @@ def write_wav(path, samples, rate=SAMPLE_RATE):
         handle.writeframes((pcm * 32767).astype("<i2").tobytes())
 
 
-def main():
+def cpu_predictor(model, embeddings, config, options):
+    session = ort.InferenceSession(str(model), options, providers=["CPUExecutionProvider"])
+    empty_shape = (config["num_hidden_layers"], 1, config["num_key_value_heads"], 0, config["head_dim"])
+
+    def predict(prefix):
+        keys = np.zeros(empty_shape, np.float32)
+        values = np.zeros_like(keys)
+        embedded = prefix.astype(np.float32, copy=False)
+        codes = []
+        for step in range(len(embeddings) + 1):
+            if step:
+                embedded = embeddings[step - 1][codes[-1]].reshape(1, 1, -1).astype(np.float32)
+            logits, keys, values = session.run(None, {
+                "inputs_embeds": embedded, "generation_steps": np.array([step], np.int64),
+                "past_keys": keys, "past_values": values,
+            })
+            codes.append(int(np.argmax(logits[0, -1, :])))
+        return codes
+
+    return predict
+
+
+def main(argv=None, predict_cp=None, cp_label="Android HTP"):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-dir", type=Path, required=True)
     parser.add_argument("--text", required=True)
     parser.add_argument("--language", default="english")
     parser.add_argument("--frames", type=int, default=24)
+    parser.add_argument("--ort-threads", type=int, default=2, help="CPU intra-op threads per ONNX session")
     parser.add_argument("--cp", choices=("fp32", "w8", "w4"), default="fp32")
     parser.add_argument("--cp-model", type=Path, help="Use this Code Predictor ONNX instead of --cp")
     parser.add_argument("--speaker", type=Path, help="Optional [1024] speaker embedding .npy")
@@ -187,7 +210,11 @@ def main():
     parser.add_argument("--raw", action="store_true", help="Skip the reference post-processing")
     parser.add_argument("--save-teacher", type=Path, help="NPZ of per-frame CP inputs and FP32 codes")
     parser.add_argument("--teacher", type=Path, help="Replay the CP on a saved teacher trajectory")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.ort_threads < 1:
+        parser.error("--ort-threads must be positive")
+    if predict_cp is not None and (args.cp_model is not None or args.cp != "fp32"):
+        parser.error("Remote CP cannot be combined with local CP selection")
     folder = args.model_dir
     rows_file = folder / "embeddings/text_embedding_rows.npz"
     if not (folder / "embeddings/text_embedding.npy").is_file():
@@ -223,11 +250,14 @@ def main():
     prefill, trailing, tts_pad, _ = build_prefill(input_ids, speaker, embs, args.language)
     print(f"tokens {input_ids.shape[1]}, prefill {prefill.shape[1]}, trailing {len(trailing)}")
     options = ort.SessionOptions()
+    options.intra_op_num_threads = args.ort_threads
     options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     providers = ["CPUExecutionProvider"]
     pre = ort.InferenceSession(str(folder / "talker_prefill.onnx"), options, providers=providers)
     dec = ort.InferenceSession(str(folder / "talker_decode.onnx"), options, providers=providers)
-    cp = ort.InferenceSession(str(cp_model), options, providers=providers)
+    if predict_cp is None:
+        predict_cp = cpu_predictor(cp_model, embs["cp_embs"][:groups - 2], cpc, options)
+        cp_label = cp_model.stem
     vocoder = ort.InferenceSession(str(folder / "vocoder.onnx"), options, providers=providers)
 
     if args.teacher is not None:
@@ -237,20 +267,9 @@ def main():
             g0 = int(teacher["g0"][index])
             tokens = np.zeros(groups, np.int64)
             tokens[0] = g0
-            keys = np.zeros((cpc["num_hidden_layers"], 1, cpc["num_key_value_heads"], 0, cpc["head_dim"]), np.float32)
-            values = np.zeros_like(keys)
             cp_in = np.concatenate([teacher["hidden"][index].reshape(1, 1, 1024),
                                     embs["talker_codec"][g0].reshape(1, 1, -1).astype(np.float32)], axis=1)
-            logits_cp, keys, values = cp.run(None, {"inputs_embeds": cp_in.astype(np.float32),
-                                                    "generation_steps": np.array([0], np.int64),
-                                                    "past_keys": keys, "past_values": values})
-            tokens[1] = int(np.argmax(logits_cp[0, -1, :]))
-            for k in range(1, groups - 1):
-                emb = embs["cp_embs"][k - 1][tokens[k]].reshape(1, 1, -1).astype(np.float32)
-                logits_cp, keys, values = cp.run(None, {"inputs_embeds": emb,
-                                                        "generation_steps": np.array([k], np.int64),
-                                                        "past_keys": keys, "past_values": values})
-                tokens[k + 1] = int(np.argmax(logits_cp[0, 0, :]))
+            tokens[1:] = predict_cp(cp_in)
             teacher_codes.append(tokens.copy())
         stacked = np.stack(teacher_codes, 0)
         waveform = vocoder.run(["waveform"], {"codes": stacked.T[None].astype(np.int64)})[0][0, 0]
@@ -260,7 +279,7 @@ def main():
         if args.dump_codes:
             np.savez(args.dump_codes, codes=stacked)
         base = np.load(args.teacher)["codes"]
-        print(f"{args.out}: teacher frames {len(stacked)}, codes {int((stacked == base).sum())}/{base.size}, cp={args.cp}")
+        print(f"{args.out}: teacher frames {len(stacked)}, codes {int((stacked == base).sum())}/{base.size}, cp={cp_label}")
         return
 
     length = prefill.shape[1]
@@ -286,18 +305,8 @@ def main():
             break
         tokens = np.zeros(groups, np.int64)
         tokens[0] = g0
-        keys = np.zeros((cpc["num_hidden_layers"], 1, cpc["num_key_value_heads"], 0, cpc["head_dim"]), np.float32)
-        values = np.zeros_like(keys)
         cp_in = np.concatenate([talker_hidden, embs["talker_codec"][g0].reshape(1, 1, -1).astype(np.float32)], axis=1)
-        cp_logits, keys, values = cp.run(None, {"inputs_embeds": cp_in, "generation_steps": np.array([0], np.int64),
-                                                "past_keys": keys, "past_values": values})
-        tokens[1] = int(np.argmax(cp_logits[0, -1, :]))
-        for k in range(1, groups - 1):
-            emb = embs["cp_embs"][k - 1][tokens[k]].reshape(1, 1, -1).astype(np.float32)
-            cp_logits, keys, values = cp.run(None, {"inputs_embeds": emb,
-                                                    "generation_steps": np.array([k], np.int64),
-                                                    "past_keys": keys, "past_values": values})
-            tokens[k + 1] = int(np.argmax(cp_logits[0, 0, :]))
+        tokens[1:] = predict_cp(cp_in)
         codes.append(tokens.copy())
         teacher_hidden.append(talker_hidden.reshape(1024).copy())
         teacher_g0.append(g0)
@@ -330,7 +339,7 @@ def main():
                  codes=stacked)
     if args.dump_codes:
         np.savez(args.dump_codes, codes=stacked)
-    print(f"{args.out}: {len(stacked)} frames, {len(waveform) / SAMPLE_RATE:.2f}s, cp={args.cp}")
+    print(f"{args.out}: {len(stacked)} frames, {len(waveform) / SAMPLE_RATE:.2f}s, cp={cp_label}")
 
 
 if __name__ == "__main__":

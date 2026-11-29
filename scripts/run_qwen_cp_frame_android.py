@@ -37,6 +37,25 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def compile_runner(compiler, sdk, native):
+    source = Path(__file__).with_name("qwen_cp_frame_runner.cpp")
+    subprocess.run([str(compiler), "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-static-libstdc++",
+                    "-I", str(sdk / "include/QNN"), str(source), "-L", str(sdk / "lib/aarch64-android"),
+                    "-lQnnSystem", "-ldl", "-o", str(native)], check=True)
+
+
+def sm6650_runner(adb, serial, sdk, timeout):
+    runner = AndroidRunner(adb, serial, sdk, "v73", timeout)
+    if runner.adb(["get-state"]) != "device" or runner.shell(["getprop", "ro.soc.model"]) != "SM6650":
+        raise SystemExit("Expected the authorized SM6650 device")
+    return runner
+
+
+def frame_environment(remote):
+    return ["env", f"LD_LIBRARY_PATH={remote}:/vendor/lib64",
+            f"ADSP_LIBRARY_PATH={remote};/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp"]
+
+
 def pack_inputs(args):
     prefixes = np.load(args.prefixes, allow_pickle=False)
     masks = np.load(args.masks, allow_pickle=False)
@@ -177,13 +196,8 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     case_count = pack_inputs(args)
     native = args.output / "cp-frame-runner"
-    source = Path(__file__).with_name("qwen_cp_frame_runner.cpp")
-    subprocess.run([str(args.compiler), "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-static-libstdc++",
-                    "-I", str(args.sdk / "include/QNN"), str(source), "-L", str(args.sdk / "lib/aarch64-android"),
-                    "-lQnnSystem", "-ldl", "-o", str(native)], check=True)
-    runner = AndroidRunner(args.adb, args.serial, args.sdk, "v73", args.timeout)
-    if runner.adb(["get-state"]) != "device" or runner.shell(["getprop", "ro.soc.model"]) != "SM6650":
-        raise SystemExit("Expected the authorized SM6650 device")
+    compile_runner(args.compiler, args.sdk, native)
+    runner = sm6650_runner(args.adb, args.serial, args.sdk, args.timeout)
     remote = runner.shell(["mktemp", "-d", "/data/local/tmp/htp-insight.XXXXXX"])
     if not TEMP_PATH.fullmatch(remote):
         raise SystemExit("ADB returned an unexpected directory")
@@ -211,8 +225,7 @@ def main():
             atomic_write(candidate_manifest, "".join(f"{steps} {name}\n" for steps, name in zip(args.steps, candidate_names)).encode())
             transfer(runner, ["push", str(candidate_manifest), f"{remote}/{candidate_manifest.name}"])
         runner.shell(["chmod", "755", f"{remote}/{native.name}"])
-        command = ["env", f"LD_LIBRARY_PATH={remote}:/vendor/lib64",
-                   f"ADSP_LIBRARY_PATH={remote};/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp"]
+        command = frame_environment(remote)
         command.extend(f"HTP_INSIGHT_CP_{name}={value}" for name, value in parameters.items() if value)
         if args.dump_buffers:
             runner.shell(["mkdir", f"{remote}/buffers"])
