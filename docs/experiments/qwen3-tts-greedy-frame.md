@@ -460,20 +460,18 @@ AdaRound 确实带来可测收益(模拟 logits −16%、逐码 3→6;设备 −
 
 在单步解码图上逐组把权重降到 4 位(其余保持 8 位),用同一批留出前缀量 Q/DQ:
 
-### 用 ASR 做客观验收:朴素 4 位坏、AdaRound 4 位可懂
+### Teacher-forcing:AdaRound 4 位已接近 W8
 
-下载 whisper-tiny(151 MB,镜像)做转写,同一段文本(36 帧闭环):
+固定 FP32 的 Talker 轨迹(每帧的 hidden 与 g0),只替换 CP,60 帧 ×16 = 960 个 code:
 
-| CP 权重 | ASR 转写 | 逐码 vs FP32 |
-| --- | --- | ---: |
-| FP32 | Hello, this is a short test of speech synthesis. | 576/576 |
-| W8 每通道 | Hello, this is a short test of speech synthesis. | 26/576 |
-| W4 每通道(朴素取整) | **Hello!** | 2/576 |
-| **W4 + AdaRound** | **Hello, this is a short test of speech synthesis.** | 20/576 |
+| 文本 | W8 | 朴素 W4 | **AdaRound W4** |
+| --- | ---: | ---: | ---: |
+| The weather is nice today. | 960/960 | 139 | **932** |
+| Please read the following sentence clearly and at a natural pace. | 943/960 | 153 | **924** |
+| Speech synthesis should sound natural and be easy to understand. | 956/960 | 125 | **926** |
 
-两个结论:
+AdaRound 把 4 位的逐码一致率从 13–16% 拉到 **96–97%**,与 W8 的 98–100% 只差 2–3 个百分点。这说明:不是 4 位权重本身不可用,而是**朴素 per-channel 取整太粗**;AdaRound 的取整方向修正足以把 4 位拉回可用区间。
 
-1. **逐码一致率不是音频质量的代理**:W8 只剩 26/576、AdaRound-4bit 只剩 20/576,但两者都能完整念对整句;朴素 4 位的 2/576 才是真的坏。闭环里误差逐帧放大,所以低逐码不等于坏音频。
-2. **AdaRound 的 4 位权重是可懂的**(至少这段),这是目前唯一在 4 位精度下通过了音频验收的方法。它只改权重取整、不增加任何字节,速度仍是 4 位的 ~109 ms 量级。
+配套:`--save-teacher/--teacher` 两个模式(保存 FP32 轨迹、只回放 CP),这样验收 CP 不再受 Talker 自由运行退化的干扰。
 
-有待补的验证:短句(3 s)样本在我的 demo 里出现「恒定音调」的退化——诊断到第一帧 code 对文本几乎不敏感(两个不同文本的首帧 15/16 相同),短文本的 trailing 只有 5–11 个 token,之后 Talker 只拿 tts_pad,容易崩。这是 demo 走法的限制,不是 CP 的结论;需要用 teacher-forcing(固定 FP32 轨迹)再跑多句 WER。
+音频侧:60 帧的 teacher 片段对短句过长(Talker 越过文本后退化),ASR 全为无效转写,已判为无效样本;音频验收沿用此前 36 帧的长句片段(FP32/W8/AdaRound-W4 均能完整转写,朴素 W4 只出 Hello)。

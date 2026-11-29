@@ -163,6 +163,8 @@ def main():
     parser.add_argument("--speaker", type=Path, help="Optional [1024] speaker embedding .npy")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--dump-codes", type=Path, help="Optional NPZ with the per-frame codes")
+    parser.add_argument("--save-teacher", type=Path, help="NPZ of per-frame CP inputs and FP32 codes")
+    parser.add_argument("--teacher", type=Path, help="Replay the CP on a saved teacher trajectory")
     args = parser.parse_args()
     folder = args.model_dir
     rows_file = folder / "embeddings/text_embedding_rows.npz"
@@ -206,6 +208,37 @@ def main():
     cp = ort.InferenceSession(str(cp_model), options, providers=providers)
     vocoder = ort.InferenceSession(str(folder / "vocoder.onnx"), options, providers=providers)
 
+    if args.teacher is not None:
+        teacher = np.load(args.teacher)
+        teacher_codes = []
+        for index in range(len(teacher["g0"])):
+            g0 = int(teacher["g0"][index])
+            tokens = np.zeros(groups, np.int64)
+            tokens[0] = g0
+            keys = np.zeros((cpc["num_hidden_layers"], 1, cpc["num_key_value_heads"], 0, cpc["head_dim"]), np.float32)
+            values = np.zeros_like(keys)
+            cp_in = np.concatenate([teacher["hidden"][index].reshape(1, 1, 1024),
+                                    embs["talker_codec"][g0].reshape(1, 1, -1).astype(np.float32)], axis=1)
+            logits_cp, keys, values = cp.run(None, {"inputs_embeds": cp_in.astype(np.float32),
+                                                    "generation_steps": np.array([0], np.int64),
+                                                    "past_keys": keys, "past_values": values})
+            tokens[1] = int(np.argmax(logits_cp[0, -1, :]))
+            for k in range(1, groups - 1):
+                emb = embs["cp_embs"][k - 1][tokens[k]].reshape(1, 1, -1).astype(np.float32)
+                logits_cp, keys, values = cp.run(None, {"inputs_embeds": emb,
+                                                        "generation_steps": np.array([k], np.int64),
+                                                        "past_keys": keys, "past_values": values})
+                tokens[k + 1] = int(np.argmax(logits_cp[0, 0, :]))
+            teacher_codes.append(tokens.copy())
+        stacked = np.stack(teacher_codes, 0)
+        waveform = vocoder.run(["waveform"], {"codes": stacked.T[None].astype(np.int64)})[0][0, 0]
+        write_wav(args.out, waveform)
+        if args.dump_codes:
+            np.savez(args.dump_codes, codes=stacked)
+        base = np.load(args.teacher)["codes"]
+        print(f"{args.out}: teacher frames {len(stacked)}, codes {int((stacked == base).sum())}/{base.size}, cp={args.cp}")
+        return
+
     length = prefill.shape[1]
     mask = np.ones((1, length), np.int64)
     pos = np.arange(length, dtype=np.int64).reshape(1, length)
@@ -219,7 +252,7 @@ def main():
     suppress = np.zeros(tc["vocab_size"], bool)
     suppress[cpc["vocab_size"]:] = True
     suppress[eos] = False
-    codes = []
+    codes, teacher_hidden, teacher_g0 = [], [], []
     decode_pos, past_len = length, length
     for step in range(args.frames):
         frame_logits = logits[0, 0, :].astype(np.float64).copy()
@@ -242,6 +275,8 @@ def main():
                                                     "past_keys": keys, "past_values": values})
             tokens[k + 1] = int(np.argmax(cp_logits[0, 0, :]))
         codes.append(tokens.copy())
+        teacher_hidden.append(talker_hidden.reshape(1024).copy())
+        teacher_g0.append(g0)
         if step < 3:
             print("  frame", step, "g0", g0, "codes", tokens.tolist(), flush=True)
         next_emb = embs["talker_codec"][g0].copy()
@@ -264,6 +299,9 @@ def main():
     stacked = np.stack(codes, 0)
     waveform = vocoder.run(["waveform"], {"codes": stacked.T[None].astype(np.int64)})[0][0, 0]
     write_wav(args.out, waveform)
+    if args.save_teacher:
+        np.savez(args.save_teacher, hidden=np.stack(teacher_hidden), g0=np.array(teacher_g0),
+                 codes=stacked)
     if args.dump_codes:
         np.savez(args.dump_codes, codes=stacked)
     print(f"{args.out}: {len(stacked)} frames, {len(waveform) / SAMPLE_RATE:.2f}s, cp={args.cp}")
