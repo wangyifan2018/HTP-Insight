@@ -121,6 +121,8 @@ def main():
     cli.add_argument("--weight-bits", type=int, choices=(4, 8), default=8)
     cli.add_argument("--w4-pattern", default="",
                      help="Regex on MatMul node names whose weight stays 4-bit when --weight-bits is 8")
+    cli.add_argument("--seqmse-candidates", type=int, default=0,
+                     help="Sequential-MSE encoding candidates per weight (0 disables)")
     cli.add_argument("--adascale-iterations", type=int, default=0,
                      help="AdaScale knowledge-distillation iterations per decoder block (0 disables)")
     cli.add_argument("--adascale-model", default="qwen3", help="AdaScale model config key")
@@ -230,6 +232,15 @@ def main():
             calibration_feeds = read_feeds(args.work, calibration, masks, split)
         sim.compute_encodings(lambda session, data: [session.run(None, feed) for feed in data],
                               calibration_feeds)
+    if args.seqmse_candidates:
+        import time
+        from aimet_onnx.sequential_mse.seq_mse import apply_seq_mse
+        if not args.calibrate:
+            raise SystemExit("SeqMSE needs the calibration feeds (--calibrate)")
+        started = time.time()
+        apply_seq_mse(sim, calibration_feeds, num_candidates=args.seqmse_candidates)
+        print(f"seqmse: {args.seqmse_candidates} candidates, {time.time() - started:.0f}s")
+
     if args.adascale_iterations:
         import time
         from aimet_onnx.adascale.adascale_optimizer import AdaScale, adascale_model_config_dict
