@@ -233,18 +233,38 @@ public:
     }
 };
 
+struct GraphOptions {
+    int optimization = 0;
+    uint32_t vtcmMb = 0;
+    uint64_t hvxThreads = 0;
+    bool pinWeights = false;
+};
+
+unsigned envSetting(const char* name) {
+    const auto* value = std::getenv(name);
+    return value ? static_cast<unsigned>(std::stoul(value)) : 0;
+}
+
 struct Stage {
     Runtime& runtime;
     QnnSystemDlc_Handle_t dlc = nullptr;
+    QnnSystemContext_Handle_t binaryMetadata = nullptr;
     Qnn_ContextHandle_t context = nullptr;
     Qnn_GraphHandle_t graph = nullptr;
+    std::vector<char> binary;
     std::vector<Qnn_Tensor_t> inputs, outputs;
     std::vector<TensorBuffer> inputBuffers, outputBuffers;
     const size_t steps;
 
     Stage(Runtime& runtime, size_t steps) : runtime(runtime), steps(steps) {}
 
-    void load(const std::string& path, int optimizationLevel = 0) {
+    void load(const std::string& path, const GraphOptions& options = {}) {
+        if (path.size() > 4 && path.compare(path.size() - 4, 4, ".bin") == 0) {
+            const auto loadStart = Clock::now();
+            loadBinary(path);
+            std::cerr << "Loaded " << path << " in " << micros(Clock::now() - loadStart) << " us\n";
+            return;
+        }
         check(runtime.system.systemDlcCreateFromFile(nullptr, path.c_str(), &dlc), "Read " + path);
         check(runtime.api.contextCreate(runtime.backend, runtime.device, nullptr, &context), "Create context");
         QnnSystemContext_GraphInfo_t* graphs = nullptr;
@@ -257,24 +277,110 @@ struct Stage {
         }
         const auto& info = graphs->graphInfoV1;
         check(runtime.api.graphRetrieve(context, info.graphName, &graph), "Retrieve " + path);
-        if (optimizationLevel) {
-            QnnHtpGraph_CustomConfig_t htp = QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT;
-            htp.option = QNN_HTP_GRAPH_CONFIG_OPTION_OPTIMIZATION;
-            htp.optimizationOption = {QNN_HTP_GRAPH_OPTIMIZATION_TYPE_FINALIZE_OPTIMIZATION_FLAG,
-                                      static_cast<float>(optimizationLevel)};
-            QnnGraph_Config_t graphConfig = QNN_GRAPH_CONFIG_INIT;
-            graphConfig.option = QNN_GRAPH_CONFIG_OPTION_CUSTOM;
-            graphConfig.customConfig = &htp;
-            const QnnGraph_Config_t* graphConfigs[] = {&graphConfig, nullptr};
-            check(runtime.api.graphSetConfig(graph, graphConfigs), "Set HTP optimization for " + path);
+        if (options.optimization || options.vtcmMb || options.hvxThreads || options.pinWeights) {
+            setConfig(options, path);
         }
+        const auto finalizeStart = Clock::now();
         check(runtime.api.graphFinalize(graph, nullptr, nullptr), "Finalize " + path);
+        std::cerr << "Finalized " << path << " in " << micros(Clock::now() - finalizeStart) << " us\n";
+        bindIo(info, path);
+    }
+
+    template <typename GraphInfo>
+    void bindIo(const GraphInfo& info, const std::string& path) {
         inputs.assign(info.graphInputs, info.graphInputs + info.numGraphInputs);
         outputs.assign(info.graphOutputs, info.graphOutputs + info.numGraphOutputs);
         bind(inputs, inputBuffers);
         bind(outputs, outputBuffers);
         describe(path, "input", inputBuffers);
         describe(path, "output", outputBuffers);
+    }
+
+    template <typename BinaryInfo>
+    void loadBinaryGraph(const BinaryInfo& info, const std::string& path) {
+        if (info.numGraphs != 1) throw std::runtime_error("Expected one graph per context binary: " + path);
+        const auto& data = info.graphs[0];
+        switch (data.version) {
+            case QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_1:
+                bindBinaryGraph(data.graphInfoV1, path);
+                break;
+            case QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_2:
+                bindBinaryGraph(data.graphInfoV2, path);
+                break;
+            case QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_3:
+                bindBinaryGraph(data.graphInfoV3, path);
+                break;
+            default:
+                throw std::runtime_error("Unsupported graph metadata in " + path);
+        }
+    }
+
+    template <typename GraphInfo>
+    void bindBinaryGraph(const GraphInfo& info, const std::string& path) {
+        check(runtime.api.graphRetrieve(context, info.graphName, &graph), "Retrieve " + path);
+        bindIo(info, path);
+    }
+
+    void loadBinary(const std::string& path) {
+        std::ifstream file(path, std::ios::binary | std::ios::ate);
+        auto size = file.tellg();
+        if (size <= 0) throw std::runtime_error("Empty or missing context binary: " + path);
+        binary.resize(static_cast<size_t>(size));
+        if (!file.seekg(0).read(binary.data(), size)) throw std::runtime_error("Could not read " + path);
+        check(runtime.system.systemContextCreate(&binaryMetadata), "Create context metadata");
+        const QnnSystemContext_BinaryInfo_t* info = nullptr;
+        check(runtime.system.systemContextGetMetaData(binaryMetadata, binary.data(), binary.size(), &info),
+              "Read context metadata from " + path);
+        if (!info) throw std::runtime_error("Missing context metadata: " + path);
+        check(runtime.api.contextCreateFromBinary(runtime.backend, runtime.device, nullptr, binary.data(),
+                                                 binary.size(), &context, nullptr), "Load context " + path);
+        switch (info->version) {
+            case QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_1:
+                loadBinaryGraph(info->contextBinaryInfoV1, path);
+                break;
+            case QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_2:
+                loadBinaryGraph(info->contextBinaryInfoV2, path);
+                break;
+            case QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_3:
+                loadBinaryGraph(info->contextBinaryInfoV3, path);
+                break;
+            default:
+                throw std::runtime_error("Unsupported context metadata in " + path);
+        }
+    }
+
+    void setConfig(const GraphOptions& options, const std::string& path) {
+        std::array<QnnHtpGraph_CustomConfig_t, 4> settings{};
+        size_t count = 0;
+        if (options.optimization) {
+            auto& option = settings[count++];
+            option.option = QNN_HTP_GRAPH_CONFIG_OPTION_OPTIMIZATION;
+            option.optimizationOption = {QNN_HTP_GRAPH_OPTIMIZATION_TYPE_FINALIZE_OPTIMIZATION_FLAG,
+                                         static_cast<float>(options.optimization)};
+        }
+        if (options.vtcmMb) {
+            auto& option = settings[count++];
+            option.option = QNN_HTP_GRAPH_CONFIG_OPTION_VTCM_SIZE_IN_MB;
+            option.vtcmSizeInMB = options.vtcmMb;
+        }
+        if (options.hvxThreads) {
+            auto& option = settings[count++];
+            option.option = QNN_HTP_GRAPH_CONFIG_OPTION_NUM_HVX_THREADS;
+            option.numHvxThreads = options.hvxThreads;
+        }
+        if (options.pinWeights) {
+            auto& option = settings[count++];
+            option.option = QNN_HTP_GRAPH_CONFIG_OPTION_OPTIMIZATION;
+            option.optimizationOption = {QNN_HTP_GRAPH_OPTIMIZATION_TYPE_ENABLE_CACHED_WEIGHTS, 1.0f};
+        }
+        std::array<QnnGraph_Config_t, 4> configs{};
+        std::array<const QnnGraph_Config_t*, 5> pointers{};
+        for (size_t i = 0; i < count; ++i) {
+            configs[i].option = QNN_GRAPH_CONFIG_OPTION_CUSTOM;
+            configs[i].customConfig = &settings[i];
+            pointers[i] = &configs[i];
+        }
+        check(runtime.api.graphSetConfig(graph, pointers.data()), "Set HTP configuration for " + path);
     }
 
     static void bind(std::vector<Qnn_Tensor_t>& tensors, std::vector<TensorBuffer>& buffers) {
@@ -336,6 +442,7 @@ struct Stage {
 
     ~Stage() {
         if (context) runtime.api.contextFree(context, nullptr);
+        if (binaryMetadata) runtime.system.systemContextFree(binaryMetadata);
         if (dlc) runtime.system.systemDlcFree(dlc);
     }
 };
@@ -352,6 +459,8 @@ int run(const char* manifest, const char* prefixesPath, const char* masksPath,
     }
     Runtime runtime;
     runtime.open();
+    GraphOptions baselineOptions;
+    baselineOptions.optimization = static_cast<int>(envSetting("HTP_INSIGHT_CP_BASELINE_OPT"));
     std::ifstream entries(manifest);
     std::vector<std::unique_ptr<Stage>> stages;
     std::string path;
@@ -361,7 +470,7 @@ int run(const char* manifest, const char* prefixesPath, const char* masksPath,
         if (!steps || steps > kSteps - total) throw std::runtime_error("Invalid graph step bounds");
         std::cerr << "Preparing " << path << '\n';
         auto stage = std::make_unique<Stage>(runtime, steps);
-        stage->load(path);
+        stage->load(path, baselineOptions);
         stages.push_back(std::move(stage));
         total += steps;
     }
@@ -372,7 +481,10 @@ int run(const char* manifest, const char* prefixesPath, const char* masksPath,
     if (candidatePath) {
         std::cerr << "Preparing " << candidatePath << '\n';
         auto graph = std::make_unique<Stage>(runtime, total);
-        graph->load(candidatePath, optimizationLevel);
+        graph->load(candidatePath, {optimizationLevel,
+                                    envSetting("HTP_INSIGHT_CP_CANDIDATE_VTCM_MB"),
+                                    envSetting("HTP_INSIGHT_CP_CANDIDATE_HVX_THREADS"),
+                                    envSetting("HTP_INSIGHT_CP_CANDIDATE_PIN_WEIGHTS") != 0});
         candidate.push_back(std::move(graph));
         arms = {"lookup_a", "fused", "lookup_b"};
     } else if (paired) {

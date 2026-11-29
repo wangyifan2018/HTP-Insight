@@ -16,6 +16,18 @@ from htp_insight.core import atomic_write, encode
 from scripts.fuse_qwen3_tts_cp import STEPS, VOCAB, WIDTH
 
 PAIRS = {"paired": ("float_a", "lookup", "float_b"), "fused": ("lookup_a", "fused", "lookup_b")}
+ADB_INTERRUPTED = ("failed to read copy response: EOF", "no devices/emulators found", "device offline")
+
+
+def transfer(runner, command, log=None):
+    for attempt in range(4):
+        try:
+            return runner.adb(command, log)
+        except RuntimeError as error:
+            if attempt == 3 or not any(message in str(error) for message in ADB_INTERRUPTED):
+                raise
+            subprocess.run([*runner.command, "wait-for-device"], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, timeout=min(runner.timeout, 30), check=True)
 
 
 def digest(path):
@@ -111,12 +123,16 @@ def main():
     cli.add_argument("--input-origin", required=True, help="Description of the Talker prefix source")
     cli.add_argument("--masks", type=Path, required=True)
     cli.add_argument("--embeddings", type=Path, required=True, help="Raw residual embedding tables")
-    cli.add_argument("--dlcs", type=Path, nargs="+", required=True, help="DLCs in execution order")
+    cli.add_argument("--dlcs", type=Path, nargs="+", required=True, help="DLCs or context binaries in execution order")
     cli.add_argument("--steps", type=int, nargs="+", required=True, help="Number of residual steps in each DLC")
     cli.add_argument("--kv-handoff", choices=("float", "lookup", "paired"), default="float",
                      help="Paired runs rotate reference A/A and lookup A/B on the same resident graphs")
-    cli.add_argument("--candidate", type=Path, help="One fused DLC to compare against the resident lookup baseline")
+    cli.add_argument("--candidate", type=Path, help="One fused DLC or prepared context binary")
     cli.add_argument("--candidate-opt", type=int, choices=(2, 3), help="Override HTP graph finalization for the candidate")
+    cli.add_argument("--baseline-opt", type=int, choices=(2, 3), help="Override HTP graph finalization for baseline graphs")
+    cli.add_argument("--candidate-vtcm-mb", type=int, help="Request this many MiB of VTCM for the candidate")
+    cli.add_argument("--candidate-hvx-threads", type=int, help="Request this many HVX threads for the candidate")
+    cli.add_argument("--candidate-pin-weights", action="store_true", help="Enable candidate HTP weight pinning")
     cli.add_argument("--dump-buffers", action="store_true", help="Capture dequantized I/O in a separate untimed pass")
     cli.add_argument("--warmup", type=int, default=1, help="Unmeasured passes over the prefix set")
     cli.add_argument("--repeats", type=int, default=3)
@@ -128,8 +144,23 @@ def main():
         cli.error("Provide positive graph lengths totaling up to 15 steps and valid repetition counts")
     if not all(path.is_file() for path in args.dlcs) or (args.candidate and not args.candidate.is_file()):
         cli.error("All DLCs must exist")
-    if args.candidate_opt and not args.candidate:
-        cli.error("--candidate-opt requires --candidate")
+    if any(path.suffix.lower() not in {".dlc", ".bin"} for path in args.dlcs):
+        cli.error("Baseline artifacts must be .dlc or .bin")
+    if args.baseline_opt and any(path.suffix.lower() == ".bin" for path in args.dlcs):
+        cli.error("--baseline-opt applies to DLCs")
+    parameters = {
+        "BASELINE_OPT": args.baseline_opt, "CANDIDATE_VTCM_MB": args.candidate_vtcm_mb,
+        "CANDIDATE_HVX_THREADS": args.candidate_hvx_threads, "CANDIDATE_PIN_WEIGHTS": int(args.candidate_pin_weights),
+    }
+    candidate_settings = args.candidate_opt or any(value for name, value in parameters.items() if name.startswith("CANDIDATE"))
+    if not args.candidate and candidate_settings:
+        cli.error("Candidate settings require --candidate")
+    if args.candidate and args.candidate.suffix.lower() not in {".dlc", ".bin"}:
+        cli.error("--candidate requires a .dlc or .bin")
+    if args.candidate and args.candidate.suffix.lower() == ".bin" and candidate_settings:
+        cli.error("Candidate preparation flags apply to DLCs")
+    if any(value is not None and value < 1 for value in (args.candidate_vtcm_mb, args.candidate_hvx_threads)):
+        cli.error("VTCM size and HVX thread count must be positive")
     mode = "fused" if args.candidate else args.kv_handoff
     args.output.mkdir(parents=True, exist_ok=True)
     case_count = pack_inputs(args)
@@ -144,38 +175,43 @@ def main():
     remote = runner.shell(["mktemp", "-d", "/data/local/tmp/htp-insight.XXXXXX"])
     if not TEMP_PATH.fullmatch(remote):
         raise SystemExit("ADB returned an unexpected directory")
-    graphs = [f"graph-{i:02d}.dlc" for i in range(len(args.dlcs))]
+    graphs = [f"graph-{i:02d}{path.suffix.lower()}" for i, path in enumerate(args.dlcs)]
+    candidate_name = f"candidate{args.candidate.suffix.lower()}" if args.candidate else None
     manifest = args.output / "graphs.txt"
     atomic_write(manifest, "".join(f"{steps} {graph}\n" for steps, graph in zip(args.steps, graphs)).encode())
     try:
         for path in [*runner.tools("basic", True)[2:], native, manifest,
                      args.output / "prefixes.raw", args.output / "masks.raw"]:
-            runner.adb(["push", str(path), f"{remote}/{path.name}"])
-        runner.adb(["push", str(args.embeddings), f"{remote}/embedding.raw"])
+            transfer(runner, ["push", str(path), f"{remote}/{path.name}"])
+        transfer(runner, ["push", str(args.embeddings), f"{remote}/embedding.raw"])
         for path, name in zip(args.dlcs, graphs):
-            runner.adb(["push", str(path), f"{remote}/{name}"])
+            transfer(runner, ["push", str(path), f"{remote}/{name}"])
         if args.candidate:
-            runner.adb(["push", str(args.candidate), f"{remote}/candidate.dlc"])
+            transfer(runner, ["push", str(args.candidate), f"{remote}/{candidate_name}"])
         runner.shell(["chmod", "755", f"{remote}/{native.name}"])
         command = ["env", f"LD_LIBRARY_PATH={remote}:/vendor/lib64",
                    f"ADSP_LIBRARY_PATH={remote};/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp"]
+        command.extend(f"HTP_INSIGHT_CP_{name}={value}" for name, value in parameters.items() if value)
         if args.dump_buffers:
             runner.shell(["mkdir", f"{remote}/buffers"])
             command.append("HTP_INSIGHT_CP_DUMP_BUFFERS=1")
         command.extend([f"./{native.name}", manifest.name, "prefixes.raw", "masks.raw", "embedding.raw",
                         str(args.warmup), str(args.repeats), "frames.csv", mode])
         if args.candidate:
-            command.append("candidate.dlc")
+            command.append(candidate_name)
             if args.candidate_opt:
                 command.append(str(args.candidate_opt))
         runner.shell(["sh", "-c", f"cd {shlex.quote(remote)} && {shlex.join(command)}"],
                      args.output / "device.log")
-        runner.adb(["pull", f"{remote}/frames.csv", str(args.output / "frames.csv")], args.output / "pull.log")
+        transfer(runner, ["pull", f"{remote}/frames.csv", str(args.output / "frames.csv")], args.output / "pull.log")
         if args.dump_buffers:
             (args.output / "buffers").mkdir(exist_ok=True)
-            runner.adb(["pull", f"{remote}/buffers/.", str(args.output / "buffers")], args.output / "buffers-pull.log")
+            transfer(runner, ["pull", f"{remote}/buffers/.", str(args.output / "buffers")], args.output / "buffers-pull.log")
     finally:
-        runner.shell(["rm", "-rf", remote])
+        try:
+            runner.shell(["rm", "-rf", remote])
+        except (RuntimeError, subprocess.TimeoutExpired) as error:
+            atomic_write(args.output / "cleanup.log", f"{error}\n".encode())
     timing, agreement = read_frames(args.output / "frames.csv", case_count, args.repeats, args.steps, mode)
     summary = {
         "device": "SM6650", "arch": "v73", "sdk": args.sdk.resolve().name,
@@ -185,11 +221,13 @@ def main():
                    for path, steps in zip(args.dlcs, args.steps)],
         "cases": case_count, "repeats": args.repeats, "warmup": args.warmup,
         "kv_handoff": "lookup" if args.candidate else mode, "timing": timing,
+        "baseline_htp_optimization": args.baseline_opt,
         "acceptance": acceptance(timing, agreement, case_count * args.repeats, mode),
     }
     if args.candidate:
         summary["candidate"] = {"path": str(args.candidate), "sha256": digest(args.candidate), "steps": sum(args.steps),
-                                "htp_optimization": args.candidate_opt}
+                                "htp_optimization": args.candidate_opt, "vtcm_mb": args.candidate_vtcm_mb,
+                                "hvx_threads": args.candidate_hvx_threads, "pin_weights": args.candidate_pin_weights}
         summary["exact_frames_vs_lookup_a"] = agreement
         summary["numeric"] = compare_codes(args.output / "frames.csv", mode)
     else:
