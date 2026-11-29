@@ -17,6 +17,7 @@ from scripts.fuse_qwen3_tts_cp import STEPS, VOCAB, WIDTH
 
 PAIRS = {"paired": ("float_a", "lookup", "float_b"), "fused": ("lookup_a", "fused", "lookup_b")}
 ADB_INTERRUPTED = ("failed to read copy response: EOF", "no devices/emulators found", "device offline")
+MIN_P50_REDUCTION = 0.05
 
 
 def transfer(runner, command, log=None):
@@ -67,7 +68,7 @@ def read_frames(path, case_count, repeats, steps, mode):
                 or len(row["step_execute_us"].split()) != submissions):
             raise ValueError("Incorrect code or execution count")
         samples = [float(row[key]) for key in ("wall_us", "execute_us", "host_us")]
-        if not np.isfinite(samples).all() or min(samples) < 0:
+        if not np.isfinite(samples).all() or min(samples[:2]) <= 0 or samples[2] < 0:
             raise ValueError("Invalid frame timing")
     timing = {arm: {key: {f"p{p}": float(np.percentile([float(row[key]) for row in measured], p))
                           for p in (50, 95)} for key in ("wall_us", "execute_us", "host_us")}
@@ -91,9 +92,13 @@ def acceptance(timing, agreement, frame_count, mode="paired"):
     speedup = 1 - candidate["p50"] / first["p50"]
     aa = abs(first["p50"] - second["p50"]) / first["p50"]
     p95_delta = candidate["p95"] - min(first["p95"], second["p95"])
-    exact = all(count == frame_count for count in agreement.values())
+    baseline_exact = agreement[second_arm] == frame_count
+    precision_passed = baseline_exact and agreement[candidate_arm] == frame_count
+    performance_passed = speedup >= MIN_P50_REDUCTION and speedup > aa and p95_delta <= 0
     return {"p50_reduction": speedup, "aa_p50_relative_delta": aa, "p95_delta_us": p95_delta,
-            "exact_codes": exact, "passed": exact and speedup >= 0.05 and speedup > aa and p95_delta <= 0}
+            "min_p50_reduction": MIN_P50_REDUCTION, "baseline_exact": baseline_exact,
+            "performance_passed": performance_passed, "precision_passed": precision_passed,
+            "exact_codes": precision_passed, "passed": precision_passed and performance_passed}
 
 
 def compare_codes(path, mode):

@@ -8,15 +8,18 @@ from pathlib import Path
 import numpy as np
 
 from htp_insight.android import AndroidRunner, TEMP_PATH
-from htp_insight.core import atomic_write, encode
+from htp_insight.core import atomic_write, digest_file, encode
 
 
 def parse_profile(path):
     lines = path.read_text().splitlines()
     header = next(index for index, line in enumerate(lines) if line.startswith("Msg Timestamp"))
     rows = [{key.strip(): value for key, value in row.items()} for row in csv.DictReader(lines[header:])]
-    return [int(row["Time"]) for row in rows
-            if row.get("Message") == "EXECUTE" and row.get("Timing Source") == "NETRUN"]
+    samples = [int(row["Time"]) for row in rows
+               if row.get("Message") == "EXECUTE" and row.get("Timing Source") == "NETRUN"]
+    if not samples or min(samples) <= 0:
+        raise ValueError(f"Expected positive NETRUN execution samples in {path}")
+    return samples
 
 
 def main():
@@ -34,14 +37,22 @@ def main():
     parser.add_argument("--htp-a", type=Path, help="HTP graph config JSON for arm a (vtcm_mb, O level)")
     parser.add_argument("--htp-b", type=Path, help="HTP graph config JSON for arm b")
     args = parser.parse_args()
+    if min(args.rounds, args.inferences, args.timeout) < 1:
+        parser.error("Rounds, inferences, and timeout must be positive")
     args.output.mkdir(parents=True, exist_ok=True)
-    data = np.load(args.feeds, allow_pickle=False)
-    names = list(data.files)
-    samples = min(len(data[names[0]]), args.inferences)
+    with np.load(args.feeds, allow_pickle=False) as archive:
+        data = dict(archive)
+    names = list(data)
+    lengths = {len(value) for value in data.values() if value.ndim}
+    if (len(lengths) != 1 or any(not value.ndim for value in data.values()) or not next(iter(lengths))):
+        parser.error("Expected nonempty feed tensors with a shared sample axis")
+    if any(not name or ":=" in name or any(char.isspace() for char in name) for name in names):
+        parser.error("Expected input tensor names supported by the QNN input list")
+    samples = min(lengths.pop(), args.inferences)
     raws = {}
-    for name in names:
+    for tensor_index, name in enumerate(names):
         for index in range(samples):
-            path = args.output / f"{name}-{index:03d}.raw"
+            path = args.output / f"input-{tensor_index}-{index:03d}.raw"
             atomic_write(path, np.ascontiguousarray(data[name][index]).tobytes())
             raws[(name, index)] = path
     runner = AndroidRunner(args.adb, args.serial, args.sdk, "v73", args.timeout)
@@ -55,7 +66,10 @@ def main():
     atomic_write(args.output / "input-list.txt", ("\n".join(lines) + "\n").encode())
     try:
         tools = runner.tools("linting" if (args.htp_a or args.htp_b) else "basic", True)
-        uploads = [*tools, args.dlc, args.dlc_b, args.output / "input-list.txt", *raws.values()]
+        arm_files = {"a": args.dlc, "b": args.dlc_b}
+        for label, path in arm_files.items():
+            runner.adb(["push", str(path), f"{remote}/arm-{label}.dlc"])
+        uploads = [*tools, args.output / "input-list.txt", *raws.values()]
         configs = {}
         for label, path in (("a", args.htp_a), ("b", args.htp_b)):
             if path is None:
@@ -73,7 +87,7 @@ def main():
         runner.shell(["chmod", "755", f"{remote}/qnn-net-run", f"{remote}/qnn-profile-viewer"])
         env = ["env", f"LD_LIBRARY_PATH={remote}:/vendor/lib64",
                f"ADSP_LIBRARY_PATH={remote};/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp"]
-        arms = [("a", args.dlc.name), ("b", args.dlc_b.name)]
+        arms = [(label, f"arm-{label}.dlc") for label in arm_files]
         steps = []
         for round_index in range(args.rounds):
             # Alternate the order every round so a monotonic thermal drift hits both arms.
@@ -95,11 +109,14 @@ def main():
                             str(args.output / f"r{round_index}{label}.csv")], args.output / "pull.log")
     finally:
         runner.shell(["rm", "-rf", remote])
-    arms = {"a": str(args.dlc), "b": str(args.dlc_b)}
-    report = {"a": arms["a"], "b": arms["b"], "samples_per_run": samples, "rounds": args.rounds, "runs": {}}
+    report = {"a": str(args.dlc), "b": str(args.dlc_b), "samples_per_run": samples, "rounds": args.rounds,
+              "method": "Interleaved, separate qnn-net-run processes",
+              "sha256": {label: digest_file(path) for label, path in arm_files.items()}, "runs": {}}
     for round_index in range(args.rounds):
         for label in ("a", "b"):
             values = parse_profile(args.output / f"r{round_index}{label}.csv")
+            if len(values) != samples:
+                raise ValueError(f"Expected {samples} NETRUN samples for round {round_index}, arm {label}")
             steady = values[1:] or values
             report["runs"][f"r{round_index}{label}"] = {
                 "samples_us": values, "steady_p50_us": float(np.median(steady)),
