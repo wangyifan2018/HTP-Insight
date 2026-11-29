@@ -460,18 +460,13 @@ AdaRound 确实带来可测收益(模拟 logits −16%、逐码 3→6;设备 −
 
 在单步解码图上逐组把权重降到 4 位(其余保持 8 位),用同一批留出前缀量 Q/DQ:
 
-### Teacher-forcing:AdaRound 4 位已接近 W8
+### AdaRound-4bit 上设备:速度对了,编码叠加还没对齐
 
-固定 FP32 的 Talker 轨迹(每帧的 hidden 与 g0),只替换 CP,60 帧 ×16 = 960 个 code:
+把 AdaRound 权重回写到源模型再重建 15 步单图(不是直接 patch 单图——直接 patch 会命中错误的权重布局):
 
-| 文本 | W8 | 朴素 W4 | **AdaRound W4** |
-| --- | ---: | ---: | ---: |
-| The weather is nice today. | 960/960 | 139 | **932** |
-| Please read the following sentence clearly and at a natural pace. | 943/960 | 153 | **924** |
-| Speech synthesis should sound natural and be easy to understand. | 956/960 | 125 | **926** |
+- FP32 重建图:**27/27 校准 + 12/12 留出** 全部逐码一致,说明 AdaRound 权重在 FP32 下不改变结果。
+- 用旧的(直接 patch 的)单图做 4 位转换并上设备:**100.8 ms/帧**(accelerator 98.6 ms),比 W8A16 单图 186 ms 快 **46%**,但逐码只有 2/180 —— 该构建的权重布局是错的,速度可参考、精度不可用。
+- 重建图重新做 4 位校准:模拟逐码 17/180。原因是 AIMET 会对**已经取整到 4 位网格**的 AdaRound 权重重新推导 per-channel scale 再量化一次,把 AdaRound 的收益抹掉了。
+- 想叠加 AdaRound 的冻结 scale 时,1.0.0 → 2.0.0 的 per-channel `axis`/长度约定还没对上(`BlockTensorQuantizer.setEncodings` 报长度不匹配),需要按张量形状补 axis。
 
-AdaRound 把 4 位的逐码一致率从 13–16% 拉到 **96–97%**,与 W8 的 98–100% 只差 2–3 个百分点。这说明:不是 4 位权重本身不可用,而是**朴素 per-channel 取整太粗**;AdaRound 的取整方向修正足以把 4 位拉回可用区间。
-
-配套:`--save-teacher/--teacher` 两个模式(保存 FP32 轨迹、只回放 CP),这样验收 CP 不再受 Talker 自由运行退化的干扰。
-
-音频侧:60 帧的 teacher 片段对短句过长(Talker 越过文本后退化),ASR 全为无效转写,已判为无效样本;音频验收沿用此前 36 帧的长句片段(FP32/W8/AdaRound-W4 均能完整转写,朴素 W4 只出 Hello)。
+结论:速度侧已经看到 ~100 ms/帧(比 186 ms 快 46%),精度侧的关键是**让 DLC 用 AdaRound 的冻结 scale 而不是重新校准**;这一步做完才能判断 4 位是否真能既快又准。
