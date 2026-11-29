@@ -97,6 +97,8 @@ def main():
                      help="Disable weight quantization to separate weight from activation error")
     cli.add_argument("--disable-quant", default="", help="Regex of activation quantizers to leave in FP32")
     cli.add_argument("--weight-bits", type=int, choices=(4, 8), default=8)
+    cli.add_argument("--w4-pattern", default="",
+                     help="Regex on MatMul node names whose weight stays 4-bit when --weight-bits is 8")
     cli.add_argument("--block-size", type=int, default=0,
                      help="Block-wise weight scales (LPBQ) for MatMul weights, e.g. 32")
     cli.add_argument("--activation-bits", type=int, choices=(8, 16), default=16,
@@ -139,6 +141,22 @@ def main():
     param = "int4" if args.weight_bits == 4 else "int8"
     sim = QuantizationSimModel(onnx.load(args.model, load_external_data=True), dummy_input=inputs,
                                param_type=param, activation_type=activation, quant_scheme=scheme)
+    selective = 0
+    if args.w4_pattern:
+        import re
+        owner = {}
+        for node in onnx.load(args.model, load_external_data=False).graph.node:
+            if node.op_type == "MatMul" and len(node.input) == 2:
+                owner[node.input[1]] = node.name
+        pattern = re.compile(args.w4_pattern)
+        names = [weight for weight, node in owner.items() if pattern.search(node)]
+        if not names:
+            raise SystemExit("--w4-pattern matched no MatMul weight")
+        for name in names:
+            sim.qc_quantize_op_dict[name].set_precision("int4")
+            selective += 1
+        print(f"selective 4-bit weights: {selective} tensors")
+
     blocked = 0
     if args.block_size:
         import re
@@ -250,7 +268,7 @@ def main():
         "code_matches": sum(case["code_matches"] for case in cases),
         "code_count": sum(case["code_count"] for case in cases),
         "setting_mismatches": len(mismatches), "unquantized_rows_dropped": dropped,
-        "disabled_quantizers": disabled, "block_size": args.block_size,
+        "disabled_quantizers": disabled, "block_size": args.block_size, "selective_w4": selective,
         "layers_tapped": layers, "cases": cases,
     }
     (args.output / "numeric.json").write_text(json.dumps(document, indent=2))
