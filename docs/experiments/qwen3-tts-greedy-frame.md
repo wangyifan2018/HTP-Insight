@@ -421,3 +421,10 @@ QnnDsp <E> Failed to finalize graph (id: 1) with err 1002
 即转换器已经产出 `FullyConnected` + block scale 的算子类,但这个 QAIRT 2.50.40 的 HTP prepare 没有为它注册 TCM 属性——不是配置能打开的开关。于是「4 位 + 块量化」这条唯一能兼顾精度的路在当前 SDK 上不可用;可执行的只剩 per-channel 4 位,而它在选择性实验里精度掉得太狠(见上表)。
 
 当前可落地的最好结果是 **W8A16 单图 186.4 ms(−4.28%)**;要到 ≤155 ms 必须接受 per-channel 4 位的精度损失,或改用**按步混合精度**(前若干步保持 W8A16、后续步 4 位),后者能把精度损失限制在帧尾。
+
+### 注意力单独 4 位与 VTCM 配置
+
+- 只把 q/k/v/o 投影降到 4 位(20 个权重):**51.0 ms(−16.7%)**,但 device logits 2.24、逐码约 15/60,仍然远低于 W8A16 的 38/60。至此 4 位在 FFN、注意力和全权重三个范围都试过,没有一个能守住精度。
+- 给配对 A/B 工具加了 `--htp-a/--htp-b`(每臂独立的 HTP 图配置 + `libQnnHtpNetRunExtensions.so`),试 `vtcm_mb=2`(基线)vs `8`:走 `qnn-net-run --config_file` 时图直接起不来(`ComposeGraphs Failed`),该路径需要并行会话那套 x86 context 生成流程才能生效,本轮没打通。
+
+**注意一个对比口径**:4 位实验用的是 AIMET 原生 1.0.0 编码,没有做 GQA 重复的网格对齐;W8A16 基线用了对齐后的 2.0.0 编码(0.56 vs 未对齐 0.78)。所以 4 位的 logits 里有一部分是对齐缺失,下一轮应先给 1.0.0 编码补上对齐再重测。

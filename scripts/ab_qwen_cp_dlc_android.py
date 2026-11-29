@@ -31,6 +31,8 @@ def main():
     parser.add_argument("--inferences", type=int, default=6)
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--htp-a", type=Path, help="HTP graph config JSON for arm a (vtcm_mb, O level)")
+    parser.add_argument("--htp-b", type=Path, help="HTP graph config JSON for arm b")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     data = np.load(args.feeds, allow_pickle=False)
@@ -52,8 +54,20 @@ def main():
              for index in range(samples)]
     atomic_write(args.output / "input-list.txt", ("\n".join(lines) + "\n").encode())
     try:
-        uploads = [*runner.tools("basic", True), args.dlc, args.dlc_b, args.output / "input-list.txt",
-                   *raws.values()]
+        tools = runner.tools("linting" if (args.htp_a or args.htp_b) else "basic", True)
+        uploads = [*tools, args.dlc, args.dlc_b, args.output / "input-list.txt", *raws.values()]
+        configs = {}
+        for label, path in (("a", args.htp_a), ("b", args.htp_b)):
+            if path is None:
+                continue
+            htp = args.output / f"htp_{label}.json"
+            atomic_write(htp, path.read_text().replace("{remote}", remote).encode())
+            backend = args.output / f"backend_{label}.json"
+            atomic_write(backend, encode({"backend_extensions": {
+                "shared_library_path": f"{remote}/libQnnHtpNetRunExtensions.so",
+                "config_file_path": f"{remote}/{htp.name}"}}))
+            configs[label] = backend.name
+            uploads.extend([htp, backend])
         for file in uploads:
             runner.adb(["push", str(file), f"{remote}/{file.name}"])
         runner.shell(["chmod", "755", f"{remote}/qnn-net-run", f"{remote}/qnn-profile-viewer"])
@@ -66,8 +80,9 @@ def main():
             order = arms if round_index % 2 == 0 else list(reversed(arms))
             for label, dlc in order:
                 out = f"r{round_index}{label}"
+                extra = f"--config_file {configs[label]} " if label in configs else ""
                 steps.append(
-                    f"mkdir -p {out} && ./qnn-net-run --model ./libQnnModelDlc.so --dlc_path {shlex.quote(dlc)} "
+                    f"mkdir -p {out} && ./qnn-net-run --model ./libQnnModelDlc.so --dlc_path {shlex.quote(dlc)} {extra}"
                     f"--backend ./libQnnHtp.so --input_list input-list.txt --output_dir {out} "
                     f"--num_inferences {samples} --keep_num_outputs 1 --output_data_type float_only "
                     f"--profiling_level basic --log_level error && "
