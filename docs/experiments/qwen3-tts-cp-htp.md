@@ -190,6 +190,12 @@ Android 端生成 Context 时，针对当前图启用权重 DLBC 收到 `dlbc we
 
 十五步离线 O3 的 Add 候选在同一批 32 条前缀上完成同进程对照。两组分步 A/A 的 p50 分别是 196.289 和 195.497 ms，p95 分别是 202.535 和 202.862 ms。单图 p50/p95 为 **182.932/186.284 ms**。相对分步 A 的 p50 降 **6.80%**，A/A 波动 **0.40%**，p95 低 **16.251 ms**。前两个 codebook 仍全对，第 3 步由 Clip 的 90/96 提升到 93/96。整帧从 Clip 的 69/96 变为 **72/96**，合计 **1,308/1,440** 个 code。自然文本全对条数从 17/20 变为 **16/20**。两种单图各自对比分步均通过性能门槛，后续用逐元素一致的重定标覆盖 Clip 和 Add 暴露的边界条件。 [整帧 A16 Add 真机回执](../../runs/qwen3-tts-0.6b/htp-boundary-replay/add-bridge-full-device/summary.json) · [首次分歧变化](../../runs/qwen3-tts-0.6b/htp-boundary-replay/add-bridge-full-device/divergence-vs-clip.json)
 
+### 精确整数 KV 交接
+
+对第一处 K/V 和第三处 K 的非恒等重定标，用分步 runner 的 FP32 中间值计算完整的 65,536 项目的网格查找表。HTP 上用 A16 乘加还原源网格整数码，再通过整数 `Convert` 与 `Gather` 查表。原生 HTP 探针对三对网格分别穷举，每对 65,536/65,536 匹配。第一处 K/V 还通过重新序列化的 DLC，在 SM6650 使用标准 `qnn-net-run` 重测了全部码值。 [原生 HTP 穷举日志](../../runs/qwen3-tts-0.6b/htp-exact-kv/native_probe.log) · [DLC 穷举运行](../../runs/qwen3-tts-0.6b/htp-exact-kv/affine/native-device/timing.json)
+
+QAIRT 2.50.40 会为 ONNX `Cast` 注入 FP16 适配。DLC 后处理将生成的索引节点改写为 `UFIXED16(scale=1,offset=0) → INT32` 的 `Convert`，移除对应的 FP16 适配器。原始 DLC 和框架追踪保留供归因。设备使用 QAIRT 正常的组图验证、finalize 与执行。三步诊断图重复三次得到 **9/9 帧**、**27/27 个 code**，两个此前失配的前缀恢复一致。三份抓取的 K/V 各 10,240 个元素，后两步 logits 各 2,048 个元素，均逐元素等于分步结果。 [诊断图回执](../../runs/qwen3-tts-0.6b/htp-exact-kv/integrated/prefix-device/summary.json) · [边界和 logits 对照](../../runs/qwen3-tts-0.6b/htp-exact-kv/integrated/prefix-device/boundary-check.json)
+
 ### 十五次 A16W4 分步与 A16W8 单图
 
 沿用十五份分步 ONNX、A16 编码、宿主 embedding 和整数 KV 交接。用 1.0.0 编码将权重换成逐通道有符号 4 位，保持转换器的非打包存储选项。共享权重的 scale 按 `max(-min/8, max/7)` 重算，并与之前五步图的 AIMET 原生 4 位编码核对。保留的 A16 边界编码与现有分步基线相同。 [编码生成与转换清单](../../runs/qwen3-tts-0.6b/htp-w4-split-comparison/conversions.tsv)
@@ -294,6 +300,8 @@ done
   --source "$repeat_clip_onnx" --target "$repeat_add_onnx" \
   --encodings "$repeat_clip_encodings" --target-encodings "$work/add.encodings"
 ```
+
+构建精确整数交接候选时，先用 `scripts.exact_qwen_cp_kv` 从 `repeat-clip` ONNX 和 encodings 生成兄弟 ONNX、对应编码和 `--plan` JSON。按同样 QAIRT 参数转换后，在 QAIRT 的 Python 环境运行 `scripts.patch_qwen_cp_kv_dlc --source "$original_dlc" --target "$integer_dlc" --plan "$plan"`。带 `--embeddings "$models/cp_greedy_embeddings.data"` 时，静态表按分步量化规则重新写入。再用对应图名准备离线 O3 Context。
 
 短归约候选在重新转换前运行 `.venv/bin/python -m scripts.compact_qwen_cp_head_norms --source "$fused_onnx" --target "$compact_onnx" --feeds "$fused_feeds"`，再用源图的 encodings 转换。两份 DLC 的 O3 对照可显式指定 `--baseline-opt 3 --candidate-opt 3`。
 
