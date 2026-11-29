@@ -128,6 +128,7 @@ def main():
                      help="AdaRound weight-rounding iterations per layer (0 disables)")
     cli.add_argument("--adaround-pattern", default="MatMul$", help="Regex on op names to round")
     cli.add_argument("--save-weights", type=Path, help="NPZ of the (rounded) 2-D initializers")
+    cli.add_argument("--block-pattern", default="onnx::MatMul", help="Regex on weight names to block-quantize")
     cli.add_argument("--block-size", type=int, default=0,
                      help="Block-wise weight scales (LPBQ) for MatMul weights, e.g. 32")
     cli.add_argument("--activation-bits", type=int, choices=(8, 16), default=16,
@@ -189,7 +190,7 @@ def main():
     blocked = 0
     if args.block_size:
         import re
-        pattern = re.compile(r"onnx::MatMul")
+        pattern = re.compile(args.block_pattern)
         for name in sim.param_names:
             if pattern.search(name):
                 sim.qc_quantize_op_dict[name]._enable_blockwise_quantization(args.block_size)

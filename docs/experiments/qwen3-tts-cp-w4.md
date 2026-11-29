@@ -1,0 +1,256 @@
+# Qwen3-TTS Code Predictor 4 位权重(W4)实验记录
+
+记录 0.6B Base Code Predictor(CP)在 HTP 上做 4 位权重的结论、复现步骤与已知坑。
+当前设备是 SM6650(Hexagon V73)+ QAIRT 2.50.40,W4 在这里**不可执行**;算法侧(AdaRound)
+已经验证成立。本文用于换到 v81(SM8850)时直接照着重跑。
+
+## 1. 一句话结论
+
+- **算法成立**:AdaRound 4 位权重在 teacher-forcing 下逐码 924-932/960(96-97%),W8 是 943-960;
+  音频 ASR 能完整转写,朴素 4 位只能转出 "Hello!"。
+- **设备不可执行**:SM6650/V73 + QAIRT 2.50.40 在“建 4 位张量”阶段就拒绝:
+  `QnnDsp <E> exits with 7004, tensor parameters not supported` /
+  `QNN_TENSOR_ERROR_INVALID_TENSOR_PARAM`。与算子形态(FC、1x1/1x2/3x3 Conv)、
+  量化模式(每通道/块)、转换目标(默认、SM8650)都无关。
+- **可交付现状**:W8A16 单图 186.4 ms / 逐码 1267-1440;W8A16 15 步分步链 195 ms / 1155-1267。
+
+## 2. 环境
+
+| 项 | 值 |
+| --- | --- |
+| 设备 | SM6650(HONOR MTN-AN80),Hexagon V73,Android 16 |
+| QAIRT | 2.50.40.260831,转换在 `htp-insight-qairt:2.50.40`(arm64)镜像里跑 |
+| AIMET | 2.44(`runs/aimet-env`,`aimet_onnx`) |
+| 模型 | `romara-labs/Qwen3-TTS-12Hz-0.6B-Base-ONNX`(HF 镜像 `hf-mirror.com`) |
+| 关键权重 | `code_predictor.onnx` + `code_predictor.onnx.data`(约 420 MB) |
+
+镜像内固定环境变量:
+
+    export PYTHONPATH=/opt/qairt/lib/python QNN_SDK_ROOT=/opt/qairt QAIRT_SDK_ROOT=/opt/qairt
+    export LD_LIBRARY_PATH=/opt/qairt/lib/aarch64-oe-linux-gcc11.2
+
+## 3. 结论证据
+
+### 3.1 精度:teacher-forcing 逐码(3 段文本 x 60 帧 x 16 = 960 码)
+
+固定 FP32 的 Talker 轨迹(每帧 hidden 与 g0),只替换 CP:
+
+| 文本 | W8 | 朴素 W4 | AdaRound W4 |
+| --- | ---: | ---: | ---: |
+| The weather is nice today. | 960/960 | 139 | **932** |
+| Please read ... natural pace. | 943/960 | 153 | **924** |
+| Speech synthesis should sound ... | 956/960 | 125 | **926** |
+
+### 3.2 精度:ASR(同一段 36 帧闭环音频)
+
+| CP 权重 | whisper-tiny 转写 |
+| --- | --- |
+| FP32 | Hello, this is a short test of speech synthesis. |
+| W8 每通道 | Hello, this is a short test of speech synthesis. |
+| W4 朴素 | **Hello!** |
+| W4 + AdaRound | Hello, this is a short test of speech synthesis. |
+
+闭环逐码会归零(W8 26/576、AdaRound 20/576),但音频仍正确——**逐码一致率不是音频质量的代理**,
+验收要用 ASR/WER。
+
+### 3.3 设备:4 位被拒的过程
+
+| 尝试 | 结果 |
+| --- | --- |
+| 4 位 FC,打包 `--pack_4_bit_weights` | `tensorCreateGraphTensor failed`(7004) |
+| 4 位 1x1 / 1x2 / 3x3 Conv,打包 | 同上 |
+| 4 位不打包(8 位容器 + 4 位编码) | 能跑(103 ms),逐码 2/180,数值无效 |
+| 4 位块量化 Conv(block 16/32/64/128) | 1x1 报 7004;3x3 在 compose 时 segfault |
+| 4 位块量化 FC | `FullyConnected_w_blk_scale` 无属性,finalize 1002 |
+| 8 位 Conv(对照) | 正常,accelerator 99 us |
+
+`qairt-dlc-info` 显示:打包版有 555 个 `sFxp_4` 权重;不打包版 `sFxp_4` 为 0、但有 555 条
+`bitwidth 4` 编码。`libQnnHtpV73Skel.so` 里 `pack_4bit_weights` 全部挂在 `ConvLayer`,
+FullyConnected 的 4bit 符号为 0。
+
+### 3.4 SDK 后端感知范围
+
+    from qti.aisw.converters.common import backend_info
+    backend_info.is_soc_model_supported("SM8650")  # True
+    backend_info.is_soc_model_supported("SM8750")  # True
+    backend_info.is_soc_model_supported("SM8550")  # False
+    backend_info.is_soc_model_supported("SM6650")  # False
+
+`--target_backend HTP` 时 SM6650/SM8550 直接报 `SOC model ... is not supported`;SM8650 能转换,
+但设备仍 7004。即这个构建的后端感知只覆盖 V75/V79。
+
+### 3.5 外部资料
+
+- ExecuTorch QNN 量化指南:`use_16a4w`(4 位每通道)min arch V68;`use_16a4w_block`(LPBQ)min arch V73。
+- Qualcomm 支持论坛:"Qnn FullyConnected not support LPBQ"(QNN 2.41)。
+- “Linear 转 Conv2d”的详细实践是 Apple ANE 的文章,不是 QNN;但数学等价本身成立(1x1 Conv = 加权 MatMul)。
+
+## 4. 复现步骤
+
+### 4.1 准备模型
+
+    dir=runs/inbox/qwen3-tts-0.6b
+    # 必需:code_predictor.onnx/.data、embeddings/*、talker_prefill.onnx/.data、vocoder.onnx/.data、talker_decode.onnx
+    # talker_decode.onnx.data 与 talker_prefill.onnx.data 内容相同(前 1 MB SHA 一致),可软链
+    cd "$dir" && ln -sf talker_prefill.onnx.data talker_decode.onnx.data
+
+### 4.2 AdaRound(单步解码图,500 迭代 / 35 个投影)
+
+AdaRound 会跳过共享参数,所以必须在**单步图**上做,再把权重回写:
+
+    chunk=runs/qwen3-tts-0.6b/htp-single-step-chunked-custom
+    runs/aimet-env/bin/python -m scripts.quantize_qwen_cp_step --work "$chunk" \
+      --model "$dir/cp_decode1_emb.onnx" \
+      --feeds "$chunk/decode-emb-inputs.npz" --calibration-feeds "$chunk/decode-emb-calibration.npz" \
+      --calibrate --encoding-version 1.0.0 --weight-bits 4 \
+      --adaround-iterations 500 --adaround-pattern '_proj/MatMul$' \
+      --save-weights "$chunk/decode-adaround-weights.npz" \
+      --save-encodings "$chunk/decode-adaround.encodings" \
+      --reference "$chunk/decode-fp32-step1.npz" --output "$chunk/aimet-adaround"
+
+耗时约 686 s。结果:模拟逐码 6/12、logits 1.067(朴素 3/12、1.266;W8A16 10/12、0.177)。
+
+### 4.3 权重回写 + 重建图
+
+**不要直接 patch 多步/单图**(布局不同,会得到错误结果)。正确做法是 patch 源模型再重建:
+
+    PYTHONPATH=. .venv/bin/python -m scripts.patch_qwen_cp_weights \
+      --source "$dir/code_predictor.onnx" --weights "$chunk/decode-adaround-weights.npz" \
+      --target "$dir/code_predictor_adar.onnx"
+
+    # 用回写后的源模型重建 15 步单图(FP32 校验必须 27/27 + 12/12)
+    .venv/bin/python -m scripts.export_qwen_cp_groups \
+      --source "$dir/code_predictor_adar.onnx" --work runs/qwen3-tts-0.6b/htp-grouped-custom \
+      --out-dir "$dir" --bounds 0,15
+
+### 4.4 4 位校准 + 打包转换
+
+    exp=runs/qwen3-tts-0.6b/htp-grouped-custom
+    runs/aimet-env/bin/python -m scripts.quantize_qwen_cp_step --work "$exp" \
+      --model "$dir/cp_unrolled_01_15.onnx" \
+      --feeds "$exp/group_01_15_holdout-feeds.npz" --calibration-feeds "$exp/group_01_15_calibration-feeds.npz" \
+      --calibrate --encoding-version 1.0.0 --weight-bits 4 \
+      --save-encodings "$exp/unrolled-adar2-w4.encodings" \
+      --reference "$exp/group_01_15_holdout-ref.npz" --output "$exp/aimet-unrolled-adar2"
+
+    # 可选:把 AdaRound 的冻结 scale 合并进来(只换 scale,保留 base 的 axis/长度)
+    PYTHONPATH=. .venv/bin/python -m scripts.merge_qwen_cp_scales \
+      --base "$exp/unrolled-adar2-w4.encodings" --scales "$chunk/decode-adaround.encodings" \
+      --target "$exp/unrolled-adar2-scaled.encodings"
+
+    docker run --rm -v "$PWD/$dir":/model:ro -v "$PWD/$exp":/out \
+      -v "$PWD/runs/qairt/sdk/2.50.40.260831":/opt/qairt:ro \
+      -e PYTHONPATH=/opt/qairt/lib/python -e QNN_SDK_ROOT=/opt/qairt -e QAIRT_SDK_ROOT=/opt/qairt \
+      -e LD_LIBRARY_PATH=/opt/qairt/lib/aarch64-oe-linux-gcc11.2 htp-insight-qairt:2.50.40 \
+      /opt/qairt-venv/bin/python /opt/qairt/bin/aarch64-oe-linux-gcc11.2/qairt-converter \
+      --input_network /model/cp_unrolled_01_15.onnx --output_path /out/unrolled-adar2-pack.dlc \
+      --quantization_overrides /out/unrolled-adar2-scaled.encodings --pack_4_bit_weights \
+      --onnx_skip_simplification --enable_framework_trace --apply_masked_softmax uncompressed
+
+### 4.5 真机
+
+    .venv/bin/python -m scripts.time_qwen_cp_dlc_android --sdk runs/qairt/sdk/2.50.40.260831 \
+      --dlc "$exp/unrolled-adar2-pack.dlc" --feeds "$exp/group_01_15_holdout-feeds.npz" \
+      --outputs codes frame_logits final_keys final_values \
+      --expect "$exp/group_01_15_holdout-ref.npz" \
+      --timeout 1200 --output "$exp/unrolled-adar2-device"
+
+### 4.6 音频与 ASR(可选,用于听感验收)
+
+    .venv/bin/python -m scripts.sample_qwen3_tts_audio --model-dir "$dir" --text "..." --frames 36 \
+      --cp-model "$dir/code_predictor_w4adar.onnx" --out runs/qwen3-tts-0.6b/audio/cp-w4adar.wav \
+      --dump-codes runs/qwen3-tts-0.6b/audio/codes-w4adar.npz
+
+whisper-tiny 转写(16 kHz 重采样后再喂):
+
+    import numpy as np, torch, wave
+    from transformers import WhisperForConditionalGeneration, WhisperProcessor
+    proc = WhisperProcessor.from_pretrained("runs/inbox/whisper-tiny")
+    model = WhisperForConditionalGeneration.from_pretrained("runs/inbox/whisper-tiny").eval()
+    with wave.open("runs/qwen3-tts-0.6b/audio/cp-w4adar.wav") as h:
+        x = np.frombuffer(h.readframes(h.getnframes()), "<i2").astype(np.float32) / 32768
+    x16 = np.interp(np.linspace(0, len(x) - 1, int(len(x) * 16000 / 24000)), np.arange(len(x)), x)
+    feats = proc(x16.astype(np.float32), sampling_rate=16000, return_tensors="pt").input_features
+    with torch.no_grad():
+        ids = model.generate(feats, max_new_tokens=64)
+    print(proc.batch_decode(ids, skip_special_tokens=True)[0])
+
+## 5. 已知坑(都踩过)
+
+1. **AIMET 2.0.0 的 `int4` 会被 QAIRT 静默忽略**,必须用原生 1.0.0(`--encoding-version 1.0.0`)。
+2. **AdaRound 跳过共享参数**:多步/单图里权重被多步共享,必须在单步图做再回写。
+3. **不要直接 patch 多步图**:会命中错误布局;要 patch 源模型后重建,并用 FP32 逐码校验(27/27 + 12/12)。
+4. **不要对已取整的 AdaRound 权重重新校准**:AIMET 会重新推导 per-channel scale,把收益抹掉;
+   要叠加 AdaRound 的冻结 scale(`merge_qwen_cp_scales` 只替换 scale,保留 base 的 axis/长度)。
+5. **1.0.0 -> 2.0.0 手写转换容易把 axis/`is_sym` 写错**,会让 Q/DQ 报 `Length of encoding vector did not match`;
+   优先用 AIMET 原生导出。
+6. **闭环 vs teacher-forcing**:闭环逐码会迅速归零,不代表音频坏;验收用 teacher-forcing 逐码 + ASR。
+7. **音频长度要对齐文本**:短文本跑 60 帧会越过文本进入退化段,ASR 全是无效转写。
+8. **打包 DLC 的 `sFxp_4` 权重维度仍是原始维度**(未减半),`qairt-dlc-info` 可核对。
+
+## 6. 在 v81(SM8850)上的复现清单
+
+按顺序执行,每步都有明确判据:
+
+1. **能力探测**
+
+       from qti.aisw.converters.common import backend_info
+       print(backend_info.is_soc_model_supported("SM8850"))   # 期望 True
+
+   并确认对应 skel(`libQnnHtpV81Skel.so`)里同时存在 `pack_4bit_weights` 的 Conv 与 FC 符号。
+2. **最小 4 位冒烟**:单层 MatMul(1024x1024)-> AIMET 4 位每通道 -> `--pack_4_bit_weights` -> 真机。
+   判据:能 compose 并跑通(这是 V73 上失败的第一步)。最小模型可直接用:
+
+       # 生成 tiny_fc4.onnx(单层 MatMul)与输入,见本文 4.x 的脚本片段
+       # 也可复用 runs/inbox/qwen3-tts-0.6b/tiny_fc4.onnx 与 tiny_fc4-feeds.npz
+
+3. **块量化再冒烟**:同模型 `--block-size 32 --block-pattern 'w'`,判据同上。
+4. **AdaRound 权重**:按 4.2 在单步图跑(500 迭代,约 11 分钟),确认模拟逐码 >=6/12。
+5. **重建 15 步单图**:FP32 必须 27/27 + 12/12。
+6. **4 位转换 + 真机**:按 4.4/4.5,判据 **<=130 ms 且逐码 >=96%**(对应 ~924/960)。
+7. **音频验收**:按 4.6 生成 36 帧长句,ASR 应完整转写。
+8. **对比基线**:W8A16 单图 186.4 ms / 1267-1440;W8 15 步分步 195 ms。
+
+预期:v81 的 4 位 FC/Conv 若能执行,整帧应落在 ~100-110 ms 区间(本次在 V73 上“假 4 位”
+实测 100.8-103.4 ms 可作速度下界参考),精度取决于 AdaRound 与块量化是否可用。
+
+## 7. 证据索引
+
+| 内容 | 路径 |
+| --- | --- |
+| AdaRound 权重与编码 | `runs/qwen3-tts-0.6b/htp-single-step-chunked-custom/decode-adaround-weights.npz`、`decode-adaround.encodings` |
+| 回写后的源模型 | `runs/inbox/qwen3-tts-0.6b/code_predictor_adar.onnx/.data` |
+| 重建的 15 步单图 | `runs/inbox/qwen3-tts-0.6b/cp_unrolled_01_15.onnx` |
+| 4 位编码与 DLC | `runs/qwen3-tts-0.6b/htp-grouped-custom/unrolled-adar2-*.encodings`、`unrolled-adar2*.dlc` |
+| 真机计时 | `runs/qwen3-tts-0.6b/htp-grouped-custom/unrolled-adar2-device/timing.json` |
+| 音频样本 | `runs/qwen3-tts-0.6b/audio/cp-{fp32,w8,w4,w4adar}.wav` |
+| 逐码对照 | `runs/qwen3-tts-0.6b/audio/codes-*.npz`、`teach*-codes.npz` |
+| 完整实验日志 | `docs/experiments/qwen3-tts-greedy-frame.md` |
+
+## 8. 相关脚本
+
+| 脚本 | 用途 |
+| --- | --- |
+| `scripts/quantize_qwen_cp_step.py` | AIMET 量化/校准/AdaRound/AdaScale/块量化/选择性 4 位 |
+| `scripts/patch_qwen_cp_weights.py` | 把取整后的权重写回源模型的副本 |
+| `scripts/point_qwen_cp_data.py` | 只改 ONNX 的外置权重指向(不复制 420 MB) |
+| `scripts/merge_qwen_cp_scales.py` | 按名替换 1.0.0 的 per-channel scale |
+| `scripts/export_qwen_cp_groups.py` | 按步区间重建 CP 图并做 FP32 校验 |
+| `scripts/time_qwen_cp_dlc_android.py` | 单 DLC 真机计时与逐码对照 |
+| `scripts/ab_qwen_cp_dlc_android.py` | 同进程交替 A/B(消温升) |
+| `scripts/sample_qwen3_tts_audio.py` | Talker+CP+vocoder 生成 WAV(可切 FP32/W8/W4) |
+| `scripts/fetch_qwen_tts_embedding_rows.py` | 按 prompt 行取 1.2 GB 文本嵌入 |
+
+
+### 4.7 最小 4 位探针(换设备时第一步跑这个)
+
+    PYTHONPATH=. .venv/bin/python -m scripts.make_w4_probe_model --kind fc --target /tmp/probe_fc.onnx
+    rm -rf /tmp/probe && runs/aimet-env/bin/python -m scripts.quantize_qwen_cp_step --work /tmp/probe \
+      --model /tmp/probe_fc.onnx --feeds /tmp/probe_fc-feeds.npz --calibration-feeds /tmp/probe_fc-feeds.npz \
+      --calibrate --encoding-version 1.0.0 --weight-bits 4 --block-pattern 'w' \
+      --save-encodings /tmp/probe/w4.encodings --reference /tmp/probe/none.npz --output /tmp/probe/aimet || true
+    # 再按 4.4 的 docker 命令转换(把 --input_network/--output_path 换成探针)并跑 4.5
+
+判据:`qnn-net-run` 能 compose 并输出时间;失败信息会是 7004 / INVALID_TENSOR_PARAM。
+`--kind conv1x1|conv1x2|conv3x3` 可切换算子形态,`--block-size 32 --block-pattern w` 可切块量化。
+
