@@ -460,18 +460,20 @@ AdaRound 确实带来可测收益(模拟 logits −16%、逐码 3→6;设备 −
 
 在单步解码图上逐组把权重降到 4 位(其余保持 8 位),用同一批留出前缀量 Q/DQ:
 
-### 音频验证链路(W8 / W4 可听样本)
+### 用 ASR 做客观验收:朴素 4 位坏、AdaRound 4 位可懂
 
-从 pinned 仓库补齐 `vocoder.onnx`(+456 MB 权重)、`talker_decode.onnx`、`cp_codec_embedding_14.npy`;`talker_decode.onnx.data` 与 `talker_prefill.onnx.data` 前 1 MB 哈希一致,软链复用,省掉 1.77 GB 下载。`text_embedding.npy` 有 1.24 GB,按 `128 + id*8192` 的 Range 请求只取 prompt 用到的行(27 行)。
+下载 whisper-tiny(151 MB,镜像)做转写,同一段文本(36 帧闭环):
 
-新增 `scripts/sample_qwen3_tts_audio.py`(Talker prefill/decode + 15 步 CP + vocoder,直接写 16-bit PCM)与 `scripts/fetch_qwen_tts_embedding_rows.py`;CP 权重按每通道对称取整可切 FP32/W8/W4。同一文本、同一 speaker embedding 生成 2.88 s 音频:
+| CP 权重 | ASR 转写 | 逐码 vs FP32 |
+| --- | --- | ---: |
+| FP32 | Hello, this is a short test of speech synthesis. | 576/576 |
+| W8 每通道 | Hello, this is a short test of speech synthesis. | 26/576 |
+| W4 每通道(朴素取整) | **Hello!** | 2/576 |
+| **W4 + AdaRound** | **Hello, this is a short test of speech synthesis.** | 20/576 |
 
-| CP 权重 | 闭环逐码 vs FP32(36 帧 ×16) | 整帧全等 | 频谱平坦度 |
-| --- | ---: | ---: | ---: |
-| FP32 | 576/576 | 36/36 | 0.143 |
-| W8 每通道 | 26/576 | 1/36 | 0.110 |
-| W4 每通道 | 2/576 | 0/36 | 0.197 |
+两个结论:
 
-**口径提醒**:这是 36 帧**闭环**连续生成——每帧的 15 个 code 会回灌进 Talker 的下一帧输入,误差逐帧放大;之前的 1267/1440 是**逐帧开环**(每帧从同一 Talker 前缀出发)。所以闭环逐码迅速归零不代表音频坏,反而说明逐码一致率不是音频质量的好代理。
+1. **逐码一致率不是音频质量的代理**:W8 只剩 26/576、AdaRound-4bit 只剩 20/576,但两者都能完整念对整句;朴素 4 位的 2/576 才是真的坏。闭环里误差逐帧放大,所以低逐码不等于坏音频。
+2. **AdaRound 的 4 位权重是可懂的**(至少这段),这是目前唯一在 4 位精度下通过了音频验收的方法。它只改权重取整、不增加任何字节,速度仍是 4 位的 ~109 ms 量级。
 
-**已知限制**:该仓库是 Base(声音克隆)模型,本地没有参考音频,`speaker_ids.json` 也是空的,所以用了固定的随机 speaker embedding;三段音频音色是任意的(三段相同),只用于对比三种权重的差异。有真实参考音频时可以用 `speaker_encoder.onnx` 生成 embedding 重跑。
+有待补的验证:短句(3 s)样本在我的 demo 里出现「恒定音调」的退化——诊断到第一帧 code 对文本几乎不敏感(两个不同文本的首帧 15/16 相同),短文本的 trailing 只有 5–11 个 token,之后 Talker 只拿 tts_pad,容易崩。这是 demo 走法的限制,不是 CP 的结论;需要用 teacher-forcing(固定 FP32 轨迹)再跑多句 WER。
