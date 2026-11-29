@@ -52,8 +52,22 @@ def adapt(nodes, first, masks, steps):
     return rows
 
 
+def norm_shapes(path):
+    """Resolve every ReduceMean output shape from ORT so the chunked reduction can
+    restore it with a static Reshape instead of Shape/Slice/Concat plumbing."""
+    model = onnx.load(path, load_external_data=False)
+    model.graph.output.extend(helper.make_tensor_value_info(node.output[0], T.FLOAT, None)
+                              for node in model.graph.node if node.op_type == "ReduceMean")
+    probe = path.with_name(path.stem + "-probe.onnx")
+    atomic_write(probe, model.SerializeToString())
+    session = make_session(probe, low_memory=True)
+    shapes = {value.name: tuple(value.shape) for value in session.get_outputs()}
+    probe.unlink()
+    return shapes
+
+
 def rewrite_norms(nodes, widths):
-    rows, scopes = [], []
+    rows, scopes, produced = [], [], {}
     for node in nodes:
         if node.op_type != "ReduceMean":
             rows.append(node)
@@ -63,18 +77,20 @@ def rewrite_norms(nodes, widths):
         if weight not in widths:
             raise ValueError(f"Unknown RMSNorm weight for {node.name}")
         width = widths[weight]
+        produced[scope + "norm_sum"] = (node.output[0], width)
         rows.extend([op("ReduceSum", [node.input[0], "cp_norm_axes"], scope + "norm_sum", keepdims=1),
                      op("Mul", [scope + "norm_sum", f"{INVERSE}{width}"], node.output[0])])
         scopes.append(scope)
-    return rows, scopes
+    return rows, scopes, produced
 
 
 def build(source, first, stop, widths, target, masks):
     built = build_static(source, first, stop, rotary=fixed_rotary_tables(source))
     graph = onnx.load(built, load_external_data=False)
     body = graph.graph
+    shapes = norm_shapes(built)
     nodes = adapt(body.node, first, masks, stop - first)
-    nodes, scopes = rewrite_norms(nodes, widths)
+    nodes, scopes, produced = rewrite_norms(nodes, widths)
     body.initializer.extend([init("cp_norm_axes", [-1]),
                              *(init(f"{INVERSE}{width}", 1 / width, np.float32)
                                for width in sorted(set(widths.values())))])
@@ -89,8 +105,13 @@ def build(source, first, stop, widths, target, masks):
         body.input.extend(helper.make_tensor_value_info(name, T.FLOAT, [1, 1, WIDTH])
                           for name in PREFIX_INPUTS)
     widths_by_output = reduction_widths(nodes)
-    nodes, chunked = rewrite(nodes, widths_by_output, 8)
-    body.initializer.extend(initializers(set(widths_by_output.values()), 8))
+    # ORT cannot resolve the leading dims of these reductions, so only use a
+    # static restore when every dimension is concrete.
+    restore = {name: tuple(shapes[source]) for name, (source, width) in produced.items()
+               if width == 1024 and source in shapes and shapes[source]
+               and all(isinstance(dim, int) and dim > 0 for dim in shapes[source])}
+    nodes, chunked = rewrite(nodes, widths_by_output, 8, chunk_widths={1024}, restore_shapes=restore)
+    body.initializer.extend(initializers(set(widths_by_output.values()), 8, restore_shapes=restore))
     for layer in sorted(masks):
         body.input.append(helper.make_tensor_value_info(f"attention_mask_{layer}", T.FLOAT, [1, 1, 2, 2]))
     if first:

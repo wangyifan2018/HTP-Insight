@@ -96,6 +96,9 @@ def main():
     cli.add_argument("--fp32-weights", action="store_true",
                      help="Disable weight quantization to separate weight from activation error")
     cli.add_argument("--disable-quant", default="", help="Regex of activation quantizers to leave in FP32")
+    cli.add_argument("--weight-bits", type=int, choices=(4, 8), default=8)
+    cli.add_argument("--activation-bits", type=int, choices=(8, 16), default=16,
+                     help="Activation bit width; 8 enables the int8 HTP path")
     cli.add_argument("--quant-scheme", choices=("min_max", "tf_enhanced"), default="min_max",
                      help="AIMET calibration range heuristic")
     cli.add_argument("--fp16-quant", default="", help="Regex of activation quantizers to keep in float16")
@@ -130,8 +133,10 @@ def main():
             holdouts = holdouts[:args.limit]
         feeds = read_feeds(args.work, holdouts, masks, split)
 
+    activation = "int8" if args.activation_bits == 8 else "int16"
+    param = "int4" if args.weight_bits == 4 else "int8"
     sim = QuantizationSimModel(onnx.load(args.model, load_external_data=True), dummy_input=inputs,
-                               param_type="int8", activation_type="int16", quant_scheme=scheme)
+                               param_type=param, activation_type=activation, quant_scheme=scheme)
     if args.fp16_quant:
         import re
         pattern = re.compile(args.fp16_quant)

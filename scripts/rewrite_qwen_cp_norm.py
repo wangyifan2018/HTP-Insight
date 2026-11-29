@@ -37,13 +37,15 @@ def reduction_widths(nodes):
     return widths
 
 
-def initializers(widths, chunks):
+def initializers(widths, chunks, restore_shapes=None):
     rows = [
         helper.make_tensor("cp_norm_slice_starts", TensorProto.INT64, [1], [0]),
         helper.make_tensor("cp_norm_slice_ends", TensorProto.INT64, [1], [-1]),
         helper.make_tensor("cp_norm_slice_axes", TensorProto.INT64, [1], [0]),
         helper.make_tensor("cp_norm_last_axis", TensorProto.INT64, [1], [1]),
     ]
+    for index, shape in enumerate(dict.fromkeys((restore_shapes or {}).values())):
+        rows.append(helper.make_tensor(f"cp_norm_restore_{index}", TensorProto.INT64, [len(shape)], list(shape)))
     for width in sorted(widths):
         if width % chunks:
             raise ValueError(f"Cannot split {width} elements into {chunks} chunks")
@@ -55,8 +57,9 @@ def initializers(widths, chunks):
     return rows
 
 
-def rewrite(nodes, widths, chunks):
+def rewrite(nodes, widths, chunks, chunk_widths=None, restore_shapes=None):
     rows, scopes = [], []
+    order = list(dict.fromkeys((restore_shapes or {}).values()))
     for node in nodes:
         if node.output[0] not in widths:
             rows.append(node)
@@ -64,18 +67,28 @@ def rewrite(nodes, widths, chunks):
         width, name = widths[node.output[0]], node.output[0]
         scope = node.name[: -len("norm_sum")]
         scopes.append(scope)
+        if chunk_widths is not None and width not in chunk_widths:
+            # A 128-wide reduction stays exact on device; keep it as one op.
+            rows.append(node)
+            continue
+        shape = (restore_shapes or {}).get(name)
+        target = f"cp_norm_restore_{order.index(shape)}" if shape else scope + "norm_target"
         rows.extend([
-            op("Shape", [node.input[0]], scope + "norm_shape"),
-            op("Slice", [scope + "norm_shape", "cp_norm_slice_starts", "cp_norm_slice_ends",
-                         "cp_norm_slice_axes"], scope + "norm_lead"),
-            op("Concat", [scope + "norm_lead", "cp_norm_last_axis"], scope + "norm_target", axis=0),
+            *( [] if shape else [
+                op("Shape", [node.input[0]], scope + "norm_shape"),
+                op("Slice", [scope + "norm_shape", "cp_norm_slice_starts", "cp_norm_slice_ends",
+                             "cp_norm_slice_axes"], scope + "norm_lead"),
+                op("Concat", [scope + "norm_lead", "cp_norm_last_axis"], scope + "norm_target", axis=0),
+            ]),
             op("Reshape", [node.input[0], f"cp_norm_split_{width}"], scope + "norm_view"),
             op("ReduceSum", [scope + "norm_view", f"cp_norm_rows_{width}"], scope + "norm_partial", keepdims=1),
             op("ReduceSum", [scope + "norm_partial", f"cp_norm_chunks_{width}"], scope + "norm_total", keepdims=1),
-            op("Reshape", [scope + "norm_total", scope + "norm_target"], name),
+            op("Reshape", [scope + "norm_total", target], name),
         ])
     if len(scopes) != len(widths):
         raise ValueError("Some RMSNorm reductions were not rewritten")
+    if chunk_widths is not None and len(rows) == len(nodes):
+        raise ValueError("No RMSNorm reduction was chunked")
     return rows, scopes
 
 
