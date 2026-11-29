@@ -184,6 +184,50 @@ def align_views(encodings, model):
     return list(rows.values()), sorted(changed)
 
 
+def _repeat_pairs(graph):
+    producers = {output: node for node in graph.node for output in node.output}
+    for node in graph.node:
+        if node.op_type != "Reshape" or len(node.output) != 1:
+            continue
+        chain, name, seen = [], node.input[0], set()
+        while name in producers and name not in seen:
+            seen.add(name)
+            parent = producers[name]
+            repeated = parent.op_type in ("Unsqueeze", "Identity", "Expand") or (
+                parent.op_type == "Concat" and len(set(parent.input)) == 1)
+            if not repeated:
+                break
+            chain.append(name)
+            name = parent.input[0]
+        if chain:
+            yield node.output[0], name, chain
+
+
+def align_repeat_sources_1p0(document, model):
+    """The 1.0.0 schema needs the same repeat-grid alignment as 2.0.0."""
+    graph = onnx.load(model, load_external_data=False).graph
+    rows = {row["name"]: row for row in document["activation_encodings"]}
+    changed = []
+    for consumer, source, chain in _repeat_pairs(graph):
+        target = rows.get(consumer)
+        if target is None or target.get("bw") != 16 or not target.get("is_sym") is False:
+            pass
+        if target is None or source not in rows:
+            continue
+        target = rows[consumer]
+        current = rows[source]
+        if (current.get("scale") == target.get("scale") and current.get("offset") == target.get("offset")
+                and current.get("is_sym") == target.get("is_sym")):
+            continue
+        for name in [source, *chain]:
+            row = rows[name]
+            for key in ("bw", "dtype", "is_sym", "scale", "offset", "enc_type"):
+                if key in target:
+                    row[key] = target[key]
+            changed.append(name)
+    return document, sorted(set(changed))
+
+
 def align_repeat_sources(encodings, model):
     """Push a symmetric consumer grid back onto the repeated KV-concat source.
 
@@ -260,12 +304,18 @@ def main():
     cli.add_argument("--align-views", action="store_true",
                      help="Give view ops (Cast/Reshape/Unsqueeze/Squeeze/Identity) their upstream grid")
     args = cli.parse_args()
-    encodings = read_encodings(args.encodings)
+    raw = json.loads(args.encodings.read_bytes())
+    if raw.get("version") == "1.0.0":
+        if not args.align_repeats:
+            raise SystemExit("1.0.0 encodings are only supported for --align-repeats")
+        encodings = None
+    else:
+        encodings = raw["encodings"]
     dlc = read_dlc_info(args.dlc_info) if args.dlc_info else {}
     if args.dlc_info and not dlc:
         raise SystemExit("No tensor encodings found in the DLC info log")
     groups = alias_groups(args.model)
-    if dlc:
+    if dlc and encodings:
         report = audit(encodings, dlc, groups)
         report.update(encodings=str(args.encodings), dlc_info=str(args.dlc_info), model=str(args.model),
                       alias_groups=len(groups))
@@ -274,14 +324,22 @@ def main():
         if args.report:
             atomic_write(args.report, encode(report))
     if args.align:
+        if not encodings:
+            raise SystemExit("--align needs 2.0.0 encodings")
         aligned, changed = align(encodings, dlc, groups, args.strategy)
         write_encodings(args.encodings, aligned, args.align)
         print(f"{args.align} ({len(changed)} alias tensors aligned to the {args.strategy} scale)")
     if args.align_repeats:
-        aligned, changed = align_repeat_sources(encodings, args.model)
-        write_encodings(args.encodings, aligned, args.align_repeats)
+        if raw.get("version") == "1.0.0":
+            aligned, changed = align_repeat_sources_1p0(raw, args.model)
+            atomic_write(args.align_repeats, encode(aligned))
+        else:
+            aligned, changed = align_repeat_sources(encodings, args.model)
+            write_encodings(args.encodings, aligned, args.align_repeats)
         print(f"{args.align_repeats} ({len(changed)} repeat-source tensors on the consumer grid)")
     if args.align_views:
+        if not encodings:
+            raise SystemExit("--align-views needs 2.0.0 encodings")
         aligned, changed = align_views(encodings, args.model)
         target = args.align_views_target or args.encodings.with_name(args.encodings.stem + "-views.encodings")
         write_encodings(args.encodings, aligned, target)
