@@ -1,16 +1,21 @@
 // Keep QNN graphs resident and execute the Code Predictor with real code/KV handoffs.
 #include <QnnInterface.h>
 #include <System/QnnSystemInterface.h>
+#include <HTP/QnnHtpGraph.h>
 #include <dlfcn.h>
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
@@ -239,7 +244,7 @@ struct Stage {
 
     Stage(Runtime& runtime, size_t steps) : runtime(runtime), steps(steps) {}
 
-    void load(const std::string& path) {
+    void load(const std::string& path, int optimizationLevel = 0) {
         check(runtime.system.systemDlcCreateFromFile(nullptr, path.c_str(), &dlc), "Read " + path);
         check(runtime.api.contextCreate(runtime.backend, runtime.device, nullptr, &context), "Create context");
         QnnSystemContext_GraphInfo_t* graphs = nullptr;
@@ -252,11 +257,24 @@ struct Stage {
         }
         const auto& info = graphs->graphInfoV1;
         check(runtime.api.graphRetrieve(context, info.graphName, &graph), "Retrieve " + path);
+        if (optimizationLevel) {
+            QnnHtpGraph_CustomConfig_t htp = QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT;
+            htp.option = QNN_HTP_GRAPH_CONFIG_OPTION_OPTIMIZATION;
+            htp.optimizationOption = {QNN_HTP_GRAPH_OPTIMIZATION_TYPE_FINALIZE_OPTIMIZATION_FLAG,
+                                      static_cast<float>(optimizationLevel)};
+            QnnGraph_Config_t graphConfig = QNN_GRAPH_CONFIG_INIT;
+            graphConfig.option = QNN_GRAPH_CONFIG_OPTION_CUSTOM;
+            graphConfig.customConfig = &htp;
+            const QnnGraph_Config_t* graphConfigs[] = {&graphConfig, nullptr};
+            check(runtime.api.graphSetConfig(graph, graphConfigs), "Set HTP optimization for " + path);
+        }
         check(runtime.api.graphFinalize(graph, nullptr, nullptr), "Finalize " + path);
         inputs.assign(info.graphInputs, info.graphInputs + info.numGraphInputs);
         outputs.assign(info.graphOutputs, info.graphOutputs + info.numGraphOutputs);
         bind(inputs, inputBuffers);
         bind(outputs, outputBuffers);
+        describe(path, "input", inputBuffers);
+        describe(path, "output", outputBuffers);
     }
 
     static void bind(std::vector<Qnn_Tensor_t>& tensors, std::vector<TensorBuffer>& buffers) {
@@ -272,6 +290,29 @@ struct Stage {
         }
     }
 
+    static void describe(const std::string& path, const char* direction, const std::vector<TensorBuffer>& buffers) {
+        for (const auto& buffer : buffers) {
+            if (buffer.type == QNN_DATATYPE_UFIXED_POINT_16) {
+                std::cerr << "Encoding " << path << ' ' << direction << ' ' << buffer.name << ' '
+                          << std::setprecision(std::numeric_limits<float>::max_digits10) << buffer.encoding.scale
+                          << ' ' << buffer.encoding.offset << '\n';
+            }
+        }
+    }
+
+    static void dump(const std::string& prefix, const std::vector<TensorBuffer>& buffers) {
+        std::vector<float> values;
+        for (const auto& buffer : buffers) {
+            auto name = buffer.name;
+            std::replace_if(name.begin(), name.end(),
+                            [](unsigned char c) { return !std::isalnum(c) && c != '-'; }, '_');
+            buffer.read(values);
+            std::ofstream file(prefix + name + ".f32", std::ios::binary);
+            if (!file.write(reinterpret_cast<const char*>(values.data()), values.size() * sizeof(float))) {
+                throw std::runtime_error("Could not capture buffer " + buffer.name);
+            }
+        }
+    }
     TensorBuffer& input(const std::string& name) {
         auto iter = std::find_if(inputBuffers.begin(), inputBuffers.end(),
                                  [&name](const auto& buffer) { return buffer.name == name; });
@@ -300,7 +341,8 @@ struct Stage {
 };
 
 int run(const char* manifest, const char* prefixesPath, const char* masksPath,
-        const char* embeddingsPath, int warmup, int repeats, const char* framesPath, const std::string& mode) {
+        const char* embeddingsPath, int warmup, int repeats, const char* framesPath, const std::string& mode,
+        const char* candidatePath, int optimizationLevel) {
     auto prefixes = readFloats(prefixesPath);
     auto masks = readFloats(masksPath);
     auto embeddings = readFloats(embeddingsPath);
@@ -325,11 +367,20 @@ int run(const char* manifest, const char* prefixesPath, const char* masksPath,
     }
     if (!entries.eof() || stages.empty()) throw std::runtime_error("Invalid DLC manifest");
     const bool paired = mode == "paired";
-    const std::vector<std::string> arms = paired ? std::vector<std::string>{"float_a", "lookup", "float_b"} :
-                                                   std::vector<std::string>{mode};
+    std::vector<std::unique_ptr<Stage>> candidate;
+    std::vector<std::string> arms{mode};
+    if (candidatePath) {
+        std::cerr << "Preparing " << candidatePath << '\n';
+        auto graph = std::make_unique<Stage>(runtime, total);
+        graph->load(candidatePath, optimizationLevel);
+        candidate.push_back(std::move(graph));
+        arms = {"lookup_a", "fused", "lookup_b"};
+    } else if (paired) {
+        arms = {"float_a", "lookup", "float_b"};
+    }
     std::array<std::vector<std::array<KvHandoff, 2>>, 2> bridges;
     for (const bool lookup : {false, true}) {
-        if (!paired && lookup != (mode == "lookup")) continue;
+        if (!paired && lookup != (mode == "lookup" || candidatePath)) continue;
         for (size_t i = 1; i < stages.size(); ++i) {
             bridges[lookup].push_back({
                 KvHandoff(stages[i - 1]->output("final_keys"), stages[i]->input("past_keys"), lookup),
@@ -344,8 +395,9 @@ int run(const char* manifest, const char* prefixesPath, const char* masksPath,
     frames << "cycle,arm,case,wall_us,execute_us,host_us,codes,step_execute_us\n";
     std::vector<float> codes;
     codes.reserve(kSteps);
-    auto measure = [&](int cycle, const std::string& arm) {
-        auto& handoffs = bridges[arm == "lookup"];
+    auto measure = [&](int cycle, const std::string& arm, bool capture) {
+        auto& graphs = arm == "fused" ? candidate : stages;
+        auto& handoffs = bridges[arm == "lookup" || arm == "lookup_a" || arm == "lookup_b"];
         for (size_t index = 0; index < cases; ++index) {
             const float* prefix = prefixes.data() + index * 2 * kWidth;
             std::array<int, kSteps> frame{};
@@ -353,8 +405,8 @@ int run(const char* manifest, const char* prefixesPath, const char* masksPath,
             double executeMicros = 0;
             auto start = Clock::now();
             size_t step = 0;
-            for (size_t stageIndex = 0; stageIndex < stages.size(); ++stageIndex) {
-                auto& stage = *stages[stageIndex];
+            for (size_t stageIndex = 0; stageIndex < graphs.size(); ++stageIndex) {
+                auto& stage = *graphs[stageIndex];
                 if (step == 0) {
                     stage.input("prefix_token_0").write(prefix, kWidth);
                     stage.input("prefix_token_1").write(prefix + kWidth, kWidth);
@@ -368,6 +420,12 @@ int run(const char* manifest, const char* prefixesPath, const char* masksPath,
                 }
                 executes[stageIndex] = stage.execute();
                 executeMicros += executes[stageIndex];
+                if (capture) {
+                    const auto file = "buffers/" + arm + "-case" + std::to_string(index) +
+                                      "-stage" + std::to_string(stageIndex) + "-";
+                    Stage::dump(file + "input-", stage.inputBuffers);
+                    Stage::dump(file + "output-", stage.outputBuffers);
+                }
                 stage.output("codes").read(codes);
                 if (codes.size() != stage.steps) throw std::runtime_error("Wrong number of output codes");
                 for (float code : codes) {
@@ -378,19 +436,23 @@ int run(const char* manifest, const char* prefixesPath, const char* masksPath,
                 }
             }
             auto wall = micros(Clock::now() - start);
-            if (cycle < 0) continue;
+            if (cycle < 0 || capture) continue;
             frames << cycle << ',' << arm << ',' << index << ',' << wall << ',' << executeMicros << ','
                    << wall - executeMicros << ',';
             for (size_t i = 0; i < total; ++i) frames << (i ? " " : "") << frame[i];
             frames << ',';
-            for (size_t i = 0; i < stages.size(); ++i) frames << (i ? " " : "") << executes[i];
+            for (size_t i = 0; i < graphs.size(); ++i) frames << (i ? " " : "") << executes[i];
             frames << '\n';
         }
     };
     for (int cycle = -warmup; cycle < repeats; ++cycle) {
         for (size_t i = 0; i < arms.size(); ++i) {
-            measure(cycle, arms[(i + cycle + warmup) % arms.size()]);
+            measure(cycle, arms[(i + cycle + warmup) % arms.size()], false);
         }
+    }
+    if (std::getenv("HTP_INSIGHT_CP_DUMP_BUFFERS")) {
+        measure(0, arms.front(), true);
+        if (candidatePath) measure(0, "fused", true);
     }
     frames.close();
     if (!frames) throw std::runtime_error("Could not write frame CSV");
@@ -400,14 +462,16 @@ int run(const char* manifest, const char* prefixesPath, const char* masksPath,
 
 int main(int argc, char** argv) {
     try {
-        if (argc != 9) {
-            throw std::runtime_error("Usage: runner manifest prefixes masks embeddings warmup repeats CSV float|lookup|paired");
+        if (argc < 9 || argc > 11) {
+            throw std::runtime_error("Usage: runner manifest prefixes masks embeddings warmup repeats CSV mode [candidate [O]]");
         }
         const std::string mode = argv[8];
-        if (mode != "float" && mode != "lookup" && mode != "paired") {
+        if ((argc >= 10) != (mode == "fused") ||
+            (mode != "float" && mode != "lookup" && mode != "paired" && mode != "fused")) {
             throw std::runtime_error("Unsupported KV handoff mode");
         }
-        return run(argv[1], argv[2], argv[3], argv[4], std::stoi(argv[5]), std::stoi(argv[6]), argv[7], mode);
+        return run(argv[1], argv[2], argv[3], argv[4], std::stoi(argv[5]), std::stoi(argv[6]), argv[7], mode,
+                   argc >= 10 ? argv[9] : nullptr, argc == 11 ? std::stoi(argv[10]) : 0);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
