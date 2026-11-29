@@ -62,6 +62,54 @@ Android runner 通过 QAIRT 接口加载 15 个已量化 DLC，Graph 和 Context
 
 Wall p50 下降 **33.9%**，超过 **0.15%** 的 A/A 差值。Wall p95 比两个浮点对照都低。六轮的查表方案 p50 均下降。收益集中在宿主 K/V 交接，量化图与 15 次 HTP 提交照常执行。验收覆盖这套 Android runner 的 CP 首帧，生产应用的缓冲绑定、连续音频帧和真实 speaker 条件另需验证。 [留出来源](../../runs/qwen3-tts-0.6b/talker-text-holdout/source.json) · [逐帧计时和 code](../../runs/qwen3-tts-0.6b/htp-frame-baseline/natural-paired/frames.csv) · [测量回执](../../runs/qwen3-tts-0.6b/htp-frame-baseline/natural-paired/summary.json)
 
+## 十五步单图的量化边界
+
+旧 W8A16 十五步单图在同样的 12 个合成 codec prompt 前缀上与分步链匹配 **135/180** 个 code、**5/12** 个整帧。单图首步有 138 个同名编码与量化分步图不同。首个单 token 步的 embedding 输入在分步图使用 `4.84295e-6` / `32667` 的 scale / zero point，旧单图查表使用 `6.49701e-6` / `35323`。旧单图还沿用 prefill 输出的 KV 网格，分步路径将其重新量化到下一步输入网格。 [旧图比对回执](../../runs/qwen3-tts-0.6b/htp-frame-baseline/synthetic-paired/unrolled-vs-15-precision.json)
+
+[编码迁移脚本](../../scripts/match_qwen_cp_frame_encodings.py) 从 15 个分步图继承逐步 activation、查表和权重编码。相同物理权重在量化网格相同时共享，三个冲突的使用位置分别绑定独立编码。在变化的 KV 交界可用显式 Q/DQ 或 Clip 表达目的网格。前两步在同进程各跑 24 帧，三种处理均 24/24 帧与基线一致。测试输入来自固定 Talker 与合成 codec prompt。
+
+| 前两步 | CP wall p50 / p95 | 同进程分步 A p50 / p95 |
+| --- | ---: | ---: |
+| 迁移编码 | 29.514 / 31.554 ms | 26.709 / 28.890 ms |
+| 迁移编码 + Clip | 29.466 / 31.899 ms | 26.939 / 29.297 ms |
+| 迁移编码 + Q/DQ | 29.518 / 31.907 ms | 26.322 / 27.747 ms |
+
+逐层 batched GQA 在十五步图中改写 75 个 attention 位置。原 12 个样本的 FP32 code、logits 和最终 K/V 最大绝对误差为 0。QAIRT 给首轮候选的 5 个 prefill grouped mask 插入 FP16 转换，SM6650 在 Compose 阶段拒绝执行。将原 mask、Q reshape 和 attention 输出的网格显式传给新张量后，转换日志中的 FP16 回退消失。 [两个 CP 步的 Q/DQ 回执](../../runs/qwen3-tts-0.6b/htp-unrolled-match/prefix/qdq-paired/summary.json) · [FP16 失败日志](../../runs/qwen3-tts-0.6b/htp-unrolled-match/prefix/grouped-qdq-paired/device.log)
+
+显式传递 mask 编码后，DLC 仍有五个 prefill `P @ V` 编译为 FP16。旧图在重复 V 后使用下游 MatMul 的对称网格，直接删除重复会让 MatMul 收到 KV 缓存的非对称网格。新图在缓存保持原网格，在 attention 分支独立做重定标。修复后，前两步的 batched GQA 和逐头 SHA 各匹配 **24/24**。两次分步 A 的 p50 分别为 26.474 和 26.864 ms，相应单图 p50 为 27.976 和 28.057 ms。 [Batched GQA 回执](../../runs/qwen3-tts-0.6b/htp-unrolled-match/prefix/batched_gqa-vgrid-paired/summary.json) · [SHA 回执](../../runs/qwen3-tts-0.6b/htp-unrolled-match/prefix/sha-vgrid-paired/summary.json)
+
+同一份两步 batched GQA DLC 使用 HTP O3 finalize 后匹配 **24/24** 帧，wall p50/p95 为 **24.933/27.915 ms**。同进程分步 A 为 26.664/29.037 ms，另一组分步对照为 27.505/29.939 ms。O3 配置改变候选的设备端编译策略。 [两步 O3 对照](../../runs/qwen3-tts-0.6b/htp-unrolled-match/prefix/batched-o3-paired/summary.json) · [Qualcomm HTP finalize 配置](https://workbench.aihub.qualcomm.com/docs/hub/api.html)
+
+尝试将两步图中的五层 K/V 直接连到对应层，移除 10 个按层 Gather，并在各层保留原有的编码边界。24/24 帧逐码一致，默认 finalize 的候选 p50 为 28.610 ms，分步 A 为 27.052 ms。 [按层 KV 对照](../../runs/qwen3-tts-0.6b/htp-unrolled-match/prefix/layer-cache-vgrid-paired/summary.json)
+
+迁移编码并使用 Clip KV 边界的全十五步单图已在同一个 Android 进程和查表分步基线上完成 A/A 与 A/B。每臂对 12 个合成提示词前缀和 20 个自然文本首帧各跑 3 轮。单图匹配 **1,275/1,440** 个 code、**69/96** 个整帧。逐输入统计，合成提示词为 145/180、6/12，较旧图的 135/180、5/12 提升。自然文本为 280/300、17/20。两组分步对照为 96/96。
+
+| 全十五步 | CP wall p50 / p95 | graphExecute p50 | 宿主 p50 |
+| --- | ---: | ---: | ---: |
+| 15 次分步 + 查表 A | 195.645 / 201.492 ms | 192.231 ms | 3.725 ms |
+| 15 次分步 + 查表 B | 195.997 / 201.364 ms | 192.183 ms | 3.635 ms |
+| 单图 + 编码迁移 + Clip | 204.778 / 207.791 ms | 204.594 ms | 0.182 ms |
+
+编码迁移版的前两个 codebook 全匹配。两个输入在第 3 个 codebook 首次偏离，后续步骤出现级联分歧。单图减少了宿主交接时间，其 graphExecute 时间较分步增加约 12.4 ms，整帧 p50 变慢 4.7%。 [原始整帧记录](../../runs/qwen3-tts-0.6b/htp-unrolled-match/full-repeat-clip/frames.csv) · [整帧回执与首次分歧](../../runs/qwen3-tts-0.6b/htp-unrolled-match/full-repeat-clip/summary.json)
+
+用相同的 32 个输入、预热和重复策略，十五步全部采用 batched GQA，候选指定 HTP O3。分步 A 的 wall p50/p95 为 **195.351/201.660 ms**，第二组分步为 **193.794/201.935 ms**，候选为 **185.012/188.505 ms**。相对分步 A，候选 p50 下降 **5.29%**。graphExecute p50 从 191.662 降至 184.861 ms，宿主 p50 从 3.716 降至 0.182 ms。自然文本子集的 wall p50 为 195.118 → 184.947 ms。性能达标，精度为 **1,278/1,440** 个 code、**72/96** 帧全对，16/20 个自然文本输入全对。该对照覆盖 batched GQA 与 O3 的组合。 [整帧 O3 回执](../../runs/qwen3-tts-0.6b/htp-unrolled-match/full-batched-o3/summary.json)
+
+只改后 14 步的 attention、保留原 prefill，继续用 O3。候选 wall p50/p95 为 **184.986/187.728 ms**，分步 A 为 **195.112/202.653 ms**。前两个 codebook 恢复 96/96，但整帧全对降为 **64/96**，总计 **1,259/1,440**，自然文本为 15/20。prefill 布局能解释一处早期分歧，后续步骤的差异仍需处理。 [保留 Prefill 的整帧回执](../../runs/qwen3-tts-0.6b/htp-unrolled-match/full-batched-decode-o3/summary.json)
+
+三步诊断图使用同一套 Android runner 在计时后拉取实际图 I/O，复现原编码迁移版在输入 10 和 12 的第 3 个 codebook 分歧。三例的 prefill logits 和两份 K/V 都逐元素相等。第 2 步的查表结果只有 2–4 个通道差 1 个 W8A16 量化级，logits 平均绝对误差已达到 0.013–0.053，随后在第 3 步改变 top-1。输入 12 的分步 top-1/top-2 间隔为 0.006。 [原始图边界差异](../../runs/qwen3-tts-0.6b/htp-unrolled-match/prefix3/native-boundary-differences.json)
+
+在同一份 prefill 输出上按分步 runner 重算目的网格，单图首个 Clip 桥每例约有 **129–162 / 10,240** 个 K 元素、**1,224–1,253 / 10,240** 个 V 元素与重算值不同。最大误差约为目的网格的一个量化级。将两步 embedding 表提前按宿主规则制成 uint16 后，三例的 embedding 输入都达到逐元素一致，两个第 3 codebook 失配仍复现。精度隔离应覆盖 KV 桥及独立图和合图中的译码算子。 [KV 重定标误差](../../runs/qwen3-tts-0.6b/htp-unrolled-match/prefix3/bridge-rounding-evidence.json) · [预量化 embedding 对照](../../runs/qwen3-tts-0.6b/htp-unrolled-match/prefix3/native-prequantized-embeddings/summary.json)
+
+按分步 runner 相同规则构造的 uint16 LUT 也测试了标准 ONNX `QuantizeLinear → Cast → Gather` 表达。QAIRT 生成 DLC 时插入两个 u16→FP16 转换，SM6650 在 Compose 阶段失败。显式暴露 Q/DQ 桥本身作为诊断输出时，转换器报告该边界无法折叠。 [单图 LUT 转换](../../runs/qwen3-tts-0.6b/htp-unrolled-match/prefix3/lut.convert.log) · [真机 LUT 日志](../../runs/qwen3-tts-0.6b/htp-unrolled-match/prefix3/lut-device/device.log) · [Q/DQ 输出探针日志](../../runs/qwen3-tts-0.6b/htp-unrolled-match/prefix3/qdq-bridge-taps.convert.log)
+
+### 权重存储与运行时搬运
+
+15 个分步 DLC 的 `model.params.bin` 合计 **1,211.5 MB**。编码迁移单图为 **175.2 MB**，同名权重在编码一致时重复引用。Batched GQA 将 DLC 中的显式 KV 重复从 150 处降到 0，两个整图版本都保留 555 个 FullyConnected。15 步保持因果链，下一步的 embedding 要等上一步的 ArgMax。共享参数减少了序列化体积，同一块权重在两次运算之间是否驻留 VTCM 仍由调度和片上容量决定。
+
+已有 SM6650 首层 CP MLP Optrace 中，56 个显式标记为 DMA 的 `weights_to_vtcm` 事件分别归属 gate、up 和 down 投影。该记录覆盖首层 MLP。整帧两臂的权重搬运字节数仍未知。用同配置采集整帧时，分别比较 weights DMA、DRAM/VTCM 带宽、spill/fill 和阻塞等待。应使用原始计数单位及同次采集的 schematic。 [DLC 参数尺寸与 DMA 证据](../../runs/qwen3-tts-0.6b/htp-unrolled-match/weight-transfer-evidence.json) · [首层 MLP Trace](../../runs/android-runs/qnn-0uqup4bq/trace.json) · [Qualcomm HTP Optrace](https://docs.qualcomm.com/bundle/publicresource/topics/80-63442-10/htp_backend.html)
+
+补采前两步的 Optrace，三臂使用同版本 SDK 和默认 finalize。Viewer 在三份 Trace 中为每个已归因的权重 DMA ID 各记录两次。按每次执行等价计数，分步 prefill 有 341 次、单 token 步有 349 次，总计 **690 次**。两步 batched GQA 合图有 **718 次**。这组证据覆盖首帧的前两步和特定编译配置。事件计数与实际传输字节、关键路径等待分别处理。 [两步 DMA 计数与证据位置](../../runs/qwen3-tts-0.6b/htp-unrolled-match/memory-optrace/dma-recurrence.json)
+
 ### 复跑
 
 用同一模型版本和残差 embedding，复用历史 W8A16 prefill 和第一个单 token CP 步。剩余 DLC 可从以下单步 ONNX 导出。 `work` 中准备原实验的 `calibration.npy`、`holdouts.npy` 和逐层加性 `attention-mask.npy`。
@@ -93,3 +141,24 @@ done
   --steps 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 \
   --kv-handoff paired --warmup 1 --repeats 6 --output "$work/natural-paired"
 ```
+
+比较单图时加入 `--candidate "$fused_dlc"`。同一个 Android 进程轮换运行单图与两组 15 次查表基线，逐码对照，并为每个失配帧记录首次偏离的 codebook。候选使用 O3 时加入 `--candidate-opt 3`。使用含中间输出的诊断图时，可用 `--dump-buffers` 在计时后记录真实的图边界张量。
+
+构造十五步 batched GQA 候选时，`groups` 指向曾生成未改写单图及其参考文件的目录。输出 ONNX 与原模型放在同目录，以复用外置权重。
+
+```bash
+encodings=("$step/step-w8a16-tails.encodings" "$step/decode-emb-vsrc.encodings")
+for n in {03..15}; do
+  encodings+=("$work/group_${n}_${n}.aligned.encodings")
+done
+.venv/bin/python -m scripts.rewrite_qwen_cp_sha --layout grouped \
+  --source "$models/cp_unrolled_01_15.onnx" --target "$models/cp_unrolled_batched.onnx" \
+  --feeds "$groups/group_01_15_holdout-feeds.npz"
+.venv/bin/python -m scripts.match_qwen_cp_frame_encodings \
+  --source "$models/cp_unrolled_batched.onnx" --target "$models/cp_unrolled_batched_match.onnx" \
+  --frame-encodings "$groups/unrolled-01_15-rep.encodings" --step-encodings "${encodings[@]}" \
+  --target-encodings "$work/batched-match.encodings" --report "$work/batched-match.json" \
+  --bridge clip --codes-only
+```
+
+将生成的 ONNX 与 encodings 用前述 QAIRT 转换参数编成 DLC，将其作为单图候选提交给 Android runner。

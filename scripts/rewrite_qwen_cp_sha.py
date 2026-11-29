@@ -52,7 +52,7 @@ def grouped_attention(graph, node, queries, key, value, scores, mask, softmax, p
     return rows
 
 
-def rewrite(graph, layout="sha"):
+def rewrite(graph, layout="sha", *, decode_only=False):
     producers = {name: node for node in graph.node for name in node.output}
 
     def producer(name, operator):
@@ -73,6 +73,8 @@ def rewrite(graph, layout="sha"):
     # for prefill and is an Identity in the unpadded single-token path.
     for node in graph.node:
         if node.op_type != "MatMul" or not node.name.endswith("/self_attn/MatMul_1"):
+            continue
+        if decode_only and node.name.startswith("prefill/"):
             continue
         sites += 1
         probabilities = producer(node.input[0], "Identity")
@@ -137,12 +139,13 @@ def main():
     parser.add_argument("--target", type=Path, required=True)
     parser.add_argument("--feeds", type=Path, required=True, help="Named batched inputs for FP32 equivalence")
     parser.add_argument("--layout", choices=("sha", "grouped"), default="sha")
+    parser.add_argument("--decode-only", action="store_true", help="Keep the two-token CP prefill attention layout")
     args = parser.parse_args()
     source, target = args.source.resolve(), args.target.resolve()
     if source.parent != target.parent or source == target:
         parser.error("Use distinct ONNX names in the same directory to share external weights")
     model = onnx.load(source, load_external_data=False)
-    sites = rewrite(model.graph, args.layout)
+    sites = rewrite(model.graph, args.layout, decode_only=args.decode_only)
     save_graph(model.graph, target)
     baseline, candidate = (make_session(path, low_memory=True) for path in (source, target))
     names = [item.name for item in baseline.get_outputs()]
