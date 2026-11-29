@@ -460,16 +460,14 @@ AdaRound 确实带来可测收益(模拟 logits −16%、逐码 3→6;设备 −
 
 在单步解码图上逐组把权重降到 4 位(其余保持 8 位),用同一批留出前缀量 Q/DQ:
 
-### 换算子(MatMul→1×1 Conv)不能解锁 4 位:拒绝发生在建张量阶段
+### Conv2D(kernel>1)也救不了:4 位张量本身不被接受
 
-1×1 卷积与带权 MatMul 数学等价,而 V73 的 skel 里 4 位 `pack_4bit_weights` 恰好只挂在 Conv 上,所以「把加权 MatMul 全换成 1×1 Conv」是值得一试的等价改写。用最小模型做了对照实验:
+接着试了真正的 2D 卷积(不是会被编译器折叠成 GEMV 的 1×1):
 
-| 模型 | 精度 | 转换 | 设备 |
+| 模型 | 权重 | 精度 | 设备 |
 | --- | --- | --- | --- |
-| 单层 1×1 Conv(1024→1024) | W8 | 正常 | **可执行,accelerator 99 µs** |
-| 同上 | 4 位打包 | `--pack_4_bit_weights` | **`tensor parameters not supported`(QnnDsp 7004)** |
-| 单层 MatMul(对照) | 4 位打包 | 同上 | 同样的 `INVALID_TENSOR_PARAM` |
+| Conv2D 3×3,[1,1024,8,8] | [1024,1024,3,3] | 4 位打包 | `tensorCreateGraphTensor failed`(QnnDsp 7004) |
+| Conv2D 1×2,[1,512,1,2](等价 1024→1024 MatMul) | [1024,512,1,2] | 4 位打包 | 同上 |
+| Conv2D 1×1(对照) | [1024,1024,1,1] | 8 位 | 可执行(99 µs) |
 
-同一个图、同一套编码结构,只有位宽不同:8 位能跑、4 位在建**张量**时就被拒。也就是说拒绝发生在算子选择之前,换算子(FC→Conv)无法绕开;skel 里的 conv 4 位符号走的是另一条(编译器内部打包/TCM 描述符)路径,当前 DLC + 量化流程够不到。
-
-`--keep_weights_quantized` 在这个 converter 构建里没有被识别(报 unrecognized arguments),因此也没有别的开关可试。
+三种卷积形状(1×1、1×2、3×3)配 4 位全部在**建张量**阶段被拒,错误与 4 位 FullyConnected 完全相同。结论:**这台设备/这个 QAIRT 构建不接受 4 位张量**,与算子形态无关;skel 里 Conv 的 `pack_4bit_weights` 属于编译器内部的打包路径,DLC 这条路够不到。等价换算子(FC→Conv、1×1→3×3)都无法绕过。
