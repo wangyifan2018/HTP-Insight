@@ -441,3 +441,21 @@ QnnDsp <E> Failed to finalize graph (id: 1) with err 1002
 ### 目标判定
 
 当前验收要求同进程常驻的十五步单图相对十五次分步 W8A16，p50 至少降 5%、收益超过 A/A 波动、p95 无回退，并逐帧匹配分步的 greedy code。离线 repeat-clip O3 已通过性能门槛，整帧精度为 69/96，需要继续定位首个失配。155 ms 留作带宽估算的参考点。 [当前验收证据](qwen3-tts-cp-htp.md#保留显式-kv-重复的离线-o3-单图)
+
+### AdaRound 对 4 位权重的恢复量
+
+用 AIMET 的 `Adaround.apply_adaround` 在单步解码图(`cp_decode1_emb.onnx`)上优化 35 个投影权重的取整方向,500 迭代/层,实测耗时 686 s。
+
+| 精度 | greedy code | logits | 每步耗时 |
+| --- | ---: | ---: | ---: |
+| W8A16(同图) | 10/12 | 0.177 | 12.26 ms |
+| 4 位,普通取整(模拟) | 3/12 | 1.266 | — |
+| **4 位 + AdaRound(模拟)** | **6/12** | **1.067** | — |
+| 4 位,普通取整(设备) | — | 1.625 | 7.61 ms |
+| **4 位 + AdaRound(设备,权重已回写)** | — | **1.496** | **7.41 ms** |
+
+AdaRound 确实带来可测收益(模拟 logits −16%、逐码 3→6;设备 −8%),但离 W8A16 的 0.177 还差一个量级。按实测速率,官方建议的 15k 迭代需要约 **5.7 小时/35 个权重**,而即便把 1.07 再降 6 倍才到 W8 水平——取整优化无法弥补 per-channel 4 位的量化噪声。
+
+配套新增:`--adaround-iterations/--adaround-pattern/--save-weights`(量化脚本)与 `scripts/patch_qwen_cp_weights.py`(把取整后的权重写回 pinned 权重副本,供融合图重建)。注意 AdaRound 会跳过**共享参数**,所以只能在单步图上做、再把权重回写到源模型重建多步图。
+
+**结论**:AdaRound 不能把 4 位拉到 W8A16 的逐码门槛;在 QAIRT 2.50.40 + SM6650 上,「4 位速度 + W8 精度」仍不可得,除非 runtime 支持块量化 4 位或放宽到音频验收。

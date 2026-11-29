@@ -99,6 +99,10 @@ def main():
     cli.add_argument("--weight-bits", type=int, choices=(4, 8), default=8)
     cli.add_argument("--w4-pattern", default="",
                      help="Regex on MatMul node names whose weight stays 4-bit when --weight-bits is 8")
+    cli.add_argument("--adaround-iterations", type=int, default=0,
+                     help="AdaRound weight-rounding iterations per layer (0 disables)")
+    cli.add_argument("--adaround-pattern", default="MatMul$", help="Regex on op names to round")
+    cli.add_argument("--save-weights", type=Path, help="NPZ of the (rounded) 2-D initializers")
     cli.add_argument("--block-size", type=int, default=0,
                      help="Block-wise weight scales (LPBQ) for MatMul weights, e.g. 32")
     cli.add_argument("--activation-bits", type=int, choices=(8, 16), default=16,
@@ -198,6 +202,29 @@ def main():
             calibration_feeds = read_feeds(args.work, calibration, masks, split)
         sim.compute_encodings(lambda session, data: [session.run(None, feed) for feed in data],
                               calibration_feeds)
+    if args.adaround_iterations:
+        import re
+        import time
+        from aimet_onnx.adaround.adaround_weight import Adaround
+        pattern = re.compile(args.adaround_pattern)
+        ops = [node.name for node in onnx.load(args.model, load_external_data=False).graph.node
+               if pattern.search(node.name)]
+        if not ops:
+            raise SystemExit("--adaround-pattern matched no op")
+        if args.adaround_iterations and not args.calibrate:
+            raise SystemExit("AdaRound needs the calibration feeds (--calibrate)")
+        started = time.time()
+        Adaround.apply_adaround(sim, calibration_feeds, num_iterations=args.adaround_iterations,
+                                nodes_to_include=ops)
+        print(f"adaround: {len(ops)} ops, {args.adaround_iterations} iterations, {time.time() - started:.0f}s")
+
+    if args.save_weights:
+        from onnx import numpy_helper
+        dumped = {tensor.name: numpy_helper.to_array(tensor)
+                  for tensor in sim.model.model.graph.initializer if len(tensor.dims) == 2}
+        np.savez(args.save_weights, **{name: np.asarray(value, np.float32) for name, value in dumped.items()})
+        print(f"dumped {len(dumped)} weight tensors to {args.save_weights}")
+
     if args.save_encodings:
         args.save_encodings.parent.mkdir(parents=True, exist_ok=True)
         sim.export(str(args.save_encodings.parent), args.save_encodings.stem, export_model=False,
