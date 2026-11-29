@@ -46,7 +46,8 @@ if [[ "$phase" == "build" ]]; then
   "$python" -m scripts.build_qwen_cp_seqmse_frame \
     --sdk "${QAIRT_SDK_ROOT:?Set QAIRT_SDK_ROOT}" --output "$out" \
     --models "${onnx[@]}" --w8-encodings "${encodings[@]}" --w8-dlcs "${dlcs[@]}" \
-    --seqmse-encodings "$step/decode-seqmse.encodings" --seqmse-weights "$step/decode-seqmse-weights.npz" \
+    --seqmse-encodings "${CP_SEQMSE_ENCODINGS:-$step/decode-seqmse.encodings}" \
+    --seqmse-weights "${CP_SEQMSE_WEIGHTS:-$step/decode-seqmse-weights.npz}" \
     ${CP_W8_STEPS:+--w8-steps "$CP_W8_STEPS"}
 elif [[ "$phase" == "report" ]]; then
   if [[ ! -s "$out/cpu-reference-rounded.npz" ]]; then
