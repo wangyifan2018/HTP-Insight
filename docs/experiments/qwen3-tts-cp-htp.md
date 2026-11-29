@@ -156,7 +156,39 @@ Android 端生成 Context 时，针对当前图启用权重 DLBC 收到 `dlbc we
 
 重新编译 `batched_all` O3，并用编译时生成的同一份 schematic 解码 SM6650 Optrace。输入是自然文本留出集合的第一条。Runtrace 记录三次图执行，带 `Start Cycle` 的逐算子事件都对应第一次执行。对该次 Chrometrace 中 `ph=X` 且 `Dominant Path Cycles` 为正的事件累加，`weights_to_vtcm` 中标为 `dma_wait` 的事件占 **41.1%**，标为 `dma` 的事件占 **1.6%**。共记录 4,533 条该名称下的 `dma` 事件，以及 2,629 条 `dma_wait`。分步全帧的 DMA 字节数还缺同口径采集。 [设备原始 Profile](../../runs/qwen3-tts-0.6b/htp-speed-priority/full-optrace/raw-before-viewer/qnn-profiling-data_0.log) · [匹配 schematic](../../runs/qwen3-tts-0.6b/htp-speed-priority/x86-full/optrace/batched_all_schematic.bin) · [计数回执](../../runs/qwen3-tts-0.6b/htp-speed-priority/full-optrace/host-decode/summary.json)
 
-按 QNN 源节点归属，FFN 的 `down_proj` 与 `gate_proj` 合计占权重 DMA 等待周期的约 **68.6%**。归属 `prefill` 的权重等待从整帧开头持续到末尾，后续定位时用 `Start Cycle` 对齐真实执行位置。可以优先试验保持各通道 W8 编码和分支 A16 量化边界的 gate/up 合并投影，在全帧 Optrace 中验证等待是否缩短。该假设需要用同进程分步 W8A16 A/A 与 A/B 验证，并检查自然文本的 greedy code。
+按 QNN 源节点归属，FFN 的 `down_proj` 与 `gate_proj` 合计占权重 DMA 等待周期的约 **68.6%**。归属 `prefill` 的权重等待从整帧开头持续到末尾，定位时用 `Start Cycle` 对齐真实执行位置。五步 gate/up 合并探针从 61.30 ms 变为 61.12 ms，暂未证实有收益。 [五步编译和实测记录](qwen3-tts-greedy-frame.md#合并-gateup-投影与-4-位权重的实测)
+
+### 保留显式 KV 重复的离线 O3 单图
+
+将原 repeat-clip DLC 用同样的 x86 O3 和 2 MiB VTCM 配置编译，在同进程与 batched GQA O3 对照时，p50 从 183.856 ms 降到 180.338 ms，降幅 **1.91%**，A/A 波动 **0.16%**。随后用完全相同的 32 个输入和 3 次重复，重新对比常驻的 15 次分步和单图。 [两种十五步单图的对照](../../runs/qwen3-tts-0.6b/htp-speed-priority/full-repeat-vs-x86-default/summary.json)
+
+| 同进程运行 | 整帧 p50 / p95 | `graphExecute` p50 | Host p50 | 与分步 A 逐帧一致 |
+| --- | ---: | ---: | ---: | ---: |
+| 十五次分步 A | 195.388 / 201.619 ms | 191.271 ms | 3.683 ms | 96/96 |
+| repeat-clip 离线 O3 单图 | 182.635 / 185.406 ms | 182.393 ms | 0.183 ms | 69/96 |
+| 十五次分步 B | 194.666 / 200.866 ms | 191.054 ms | 3.704 ms | 96/96 |
+
+单图整帧 p50 降 **6.53%**，A/A 波动 **0.37%**，p95 比两组分步中较低的一组再降 **15.460 ms**。前两个 codebook 在 96 次执行中均匹配。第 3 个 codebook 最早失配，涉及两个输入。最终 **1,275/1,440** 个 code 一致，三次均全对的自然文本有 **17/20** 条。该配置是目前性能最好的 W8A16 单图，整帧精度仍待通过。 [直接对照回执](../../runs/qwen3-tts-0.6b/htp-speed-priority/full-repeat-x86-vs-split/summary.json) · [逐帧记录](../../runs/qwen3-tts-0.6b/htp-speed-priority/full-repeat-x86-vs-split/frames.csv)
+
+用字节一致的 repeat-clip Context 以及同次生成的 schematic 采集相同自然文本输入。两份逐算子 Optrace 各覆盖三次 Runtrace 中的第一次执行。相对 batched GQA，`weights_to_vtcm` 中 `dma` 事件从 4,533 减少到 4,288，`dma_wait` 的 Dominant Path Cycles 从 97.10M 增到 98.84M。权重等待占比从 41.1% 变为 42.6%。这次采集未观察到权重等待缩短。两组整帧 DMA 字节数仍需单独测量。 [Batched GQA 计数回执](../../runs/qwen3-tts-0.6b/htp-speed-priority/full-optrace/host-decode/comparison-summary.json) · [Repeat 计数回执](../../runs/qwen3-tts-0.6b/htp-speed-priority/repeat-optrace/host-decode/comparison-summary.json)
+
+### 第一处 KV 交接回放
+
+在同一份三步 W8A16 诊断图中，将第一处 K/V 交接替换为显式输入。用 Android runner 记录的三组分步输入和三组旧单图输出给同一份诊断图回放。两种输入使用相同的目的编码和后续算子。
+
+| Talker 留出前缀编号 | 分步第 3 个 code | 回放分步 K/V | 回放旧单图 K/V |
+| --- | ---: | ---: | ---: |
+| 0 | 2013 | 2013 | 2013 |
+| 10 | 382 | 382 | 827 |
+| 12 | 575 | 575 | 22 |
+
+回放分步 K/V 时，三个输入的第 2、3 步 logits 均与分步逐元素一致。回放旧单图的 K/V 时，第 2、3 步 logits 均与原单图逐元素一致。两种回放复现了差异，确认这两个最早失配来自第一处 K/V 重定标。 [逐输入回放结果](../../runs/qwen3-tts-0.6b/htp-boundary-replay/comparison.json) · [设备日志](../../runs/qwen3-tts-0.6b/htp-boundary-replay/device/device.log)
+
+在独立真机小图中，穷举第一处 K/V 交接的 65,536 个源 uint16 code，将 Clip 改成带极小常数的 A16 Add。三个诊断输入共 30,720 个元素中，K 的单级误差从 425 个降到 121 个，V 从 3,720 个降到 37 个。两支仍存在单级误差。小图结果用于筛选精度候选。 [小图数值回执](../../runs/qwen3-tts-0.6b/htp-boundary-replay/requant-probe/comparison.json)
+
+在三步诊断图中，Add 修复了输入 12 的第 3 个 code。输入 10 仍偏离，输入 0 保持一致。三条输入各重复三次，Add 候选与分步一致 6/9 帧。两组分步对照 9/9 帧一致。 [三步 A16 Add 真机回执](../../runs/qwen3-tts-0.6b/htp-boundary-replay/add-bridge-prefix-device/summary.json)
+
+十五步离线 O3 的 Add 候选在同一批 32 条前缀上完成同进程对照。两组分步 A/A 的 p50 分别是 196.289 和 195.497 ms，p95 分别是 202.535 和 202.862 ms。单图 p50/p95 为 **182.932/186.284 ms**。相对分步 A 的 p50 降 **6.80%**，A/A 波动 **0.40%**，p95 低 **16.251 ms**。前两个 codebook 仍全对，第 3 步由 Clip 的 90/96 提升到 93/96。整帧从 Clip 的 69/96 变为 **72/96**，合计 **1,308/1,440** 个 code。自然文本全对条数从 17/20 变为 **16/20**。两种单图各自对比分步均通过性能门槛，后续用逐元素一致的重定标覆盖 Clip 和 Add 暴露的边界条件。 [整帧 A16 Add 真机回执](../../runs/qwen3-tts-0.6b/htp-boundary-replay/add-bridge-full-device/summary.json) · [首次分歧变化](../../runs/qwen3-tts-0.6b/htp-boundary-replay/add-bridge-full-device/divergence-vs-clip.json)
 
 ### 复跑
 
@@ -192,6 +224,15 @@ done
 
 比较单图时加入 `--candidate "$fused_dlc"`。同一个 Android 进程轮换运行单图与两组 15 次查表基线，逐码对照，并为每个失配帧记录首次偏离的 codebook。候选使用 O3 时加入 `--candidate-opt 3`。使用含中间输出的诊断图时，可用 `--dump-buffers` 在计时后记录真实的图边界张量。
 
+复跑第一处 K/V 诊断时，将 `replay_source` 指向具有 `decode1/bridge_keys` 和 `decode1/bridge_values` 输出的三步诊断图。`selected_prefixes` 必须与 `buffers` 对应，`replay_onnx` 和源图放在同一目录。用下述入口生成模型和输入。用 `replay.encodings` 转换为 W8A16 后，通过 `scripts.time_qwen_cp_dlc_android --feeds "$out/replay-inputs.npz"` 采集 code 和两组 logits。前一半输入使用分步 K/V，后一半使用旧单图 K/V。
+
+```bash
+.venv/bin/python -m scripts.replay_qwen_cp_kv \
+  --source "$replay_source" --target "$replay_onnx" --encodings "$matched_encodings" \
+  --prefixes "$selected_prefixes" --masks "$work/attention-mask.npy" \
+  --buffers "$buffers" --output "$out"
+```
+
 构造十五步 batched GQA 候选时，`groups` 指向曾生成未改写单图及其参考文件的目录。输出 ONNX 与原模型放在同目录，以复用外置权重。
 
 ```bash
@@ -211,9 +252,17 @@ done
 
 将生成的 ONNX 与 encodings 用前述 QAIRT 转换参数编成 DLC，将其作为单图候选提交给 Android runner。
 
+从同一份已经迁移编码的 `repeat-clip` ONNX 和 encodings 构建 A16 Add 候选。该改写只替换第一处交接的两条 Clip，保留目的编码和其余节点。再用 `add.encodings` 转换并进行同进程对照。
+
+```bash
+.venv/bin/python -m scripts.rewrite_qwen_cp_kv_bridge \
+  --source "$repeat_clip_onnx" --target "$repeat_add_onnx" \
+  --encodings "$repeat_clip_encodings" --target-encodings "$work/add.encodings"
+```
+
 短归约候选在重新转换前运行 `.venv/bin/python -m scripts.compact_qwen_cp_head_norms --source "$fused_onnx" --target "$compact_onnx" --feeds "$fused_feeds"`，再用源图的 encodings 转换。两份 DLC 的 O3 对照可显式指定 `--baseline-opt 3 --candidate-opt 3`。
 
-在 x86 Linux 上用 QAIRT 2.50.40 准备离线 Context。先用 `qnn-dlc-info` 核对 DLC 内图名。以下参数对应本次 `batched_all` 图与 SM6650 设备。将 `model.bin` 作为 Android 对照的 `--candidate` 参数。采集 Optrace 时，在同一条编译命令加 `--profiling_option optrace`，保留同时生成的 schematic 并使用对应的 profiling Context。
+在 x86 Linux 上用 QAIRT 2.50.40 准备离线 Context。先用 `qairt-dlc-info` 核对 DLC 内图名。以下参数对应本次 `batched_all` 图与 SM6650 设备。复跑更快的显式 KV 重复版时，使用 repeat-clip DLC 并把配置中的图名改成 `repeat_clip`。将 `model.bin` 作为 Android 对照的 `--candidate` 参数。采集 Optrace 时，在同一条编译命令加 `--profiling_level detailed --profiling_option optrace`，保留同时生成的 schematic 并使用对应的 profiling Context。
 
 ```bash
 hostlib="$QAIRT_SDK_ROOT/lib/x86_64-linux-clang"

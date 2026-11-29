@@ -7,7 +7,6 @@ from pathlib import Path
 import numpy as np
 import onnx
 from onnx import helper, numpy_helper
-from onnx import helper
 
 from htp_insight.core import atomic_write, encode
 from scripts.audit_qwen_cp_encodings import read_encodings, write_encodings
@@ -31,6 +30,13 @@ def bridge_nodes(graph, rows, source, target, encoding, method):
     scale = np.float32(encoding["y_scale"])
     zero = np.uint16(encoding.get("y_zero_point", 0))
     rows[target] = {**encoding, "name": target}
+    if method == "add":
+        bias = target + "_probe_bias"
+        value = np.float32(scale * 0.001)
+        graph.initializer.append(init(bias, value.reshape(1, 1, 1, 1, 1), np.float32))
+        rows[bias] = {"name": bias, "output_dtype": "uint16", "y_scale": float(value) / 16384,
+                      "y_zero_point": 32768}
+        return [op("Add", [source, bias], target)]
     if method == "clip":
         low, high = target + "/min", target + "/max"
         graph.initializer.extend([init(low, -int(zero) * scale, np.float32),
