@@ -159,6 +159,7 @@ def main():
     parser.add_argument("--language", default="english")
     parser.add_argument("--frames", type=int, default=24)
     parser.add_argument("--cp", choices=("fp32", "w8", "w4"), default="fp32")
+    parser.add_argument("--cp-model", type=Path, help="Use this Code Predictor ONNX instead of --cp")
     parser.add_argument("--speaker", type=Path, help="Optional [1024] speaker embedding .npy")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--dump-codes", type=Path, help="Optional NPZ with the per-frame codes")
@@ -175,7 +176,9 @@ def main():
     groups = tc["num_code_groups"]
     eos = tc["codec_eos_token_id"]
     cp_source = folder / "code_predictor.onnx"
-    if args.cp == "fp32":
+    if args.cp_model is not None:
+        cp_model = args.cp_model
+    elif args.cp == "fp32":
         cp_model = cp_source
     else:
         bits = 4 if args.cp == "w4" else 8
