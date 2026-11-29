@@ -205,6 +205,18 @@ Android 端生成 Context 时，针对当前图启用权重 DLBC 收到 `dlbc we
 
 同进程下，W4 分步的 p50 比 W8 单图低 **37.8%**，W4 A/A 波动 **0.08%**，两臂的输出 96/96 帧一致。W4 与分步 W8 在第一个 codebook 就有 **42/96** 次分歧。W4 分步的 `graphExecute` p50 为 105.319 ms，单图为 175.295 ms，Host p50 则分别为 3.666 和 0.183 ms。当前的严格逐码目标仍由 W8 单图路线推进，优先修复图内 KV 重定标。 [配对计时与逐码结果](../../runs/qwen3-tts-0.6b/htp-w4-split-comparison/comparison.json) · [真机逐帧记录](../../runs/qwen3-tts-0.6b/htp-w4-split-comparison/paired-device/frames.csv) · [分步 W8 精度基线](../../runs/qwen3-tts-0.6b/htp-boundary-replay/add-bridge-full-device/summary.json)
 
+### Attention 的选择性 W4
+
+保持 A16 编码、MLP 和 codebook head 的 W8 编码，只改变指定 attention 投影的静态权重。Q、K、V 和 O 的全量方案每步使用 20 份 W4 权重，Q 投影方案每步使用 5 份 W4 权重。prefill 编译产物的详细轴编码同时包含 16、8 和 4 位。三项试验各用 32 条 Talker 前缀暖机一遍，再测三轮。每轮在同一进程交替执行两组原 15 次 W8 分步和一组混精度分步。两路都用整数 K/V 交接。 [混精度转换清单](../../runs/qwen3-tts-0.6b/htp-mixed-w4/conversions.tsv) · [编译产物编码](../../runs/qwen3-tts-0.6b/htp-mixed-w4/attention-01.dlc-info)
+
+| W4 权重范围 | 分步 W8 A p50/p95 | 混精度 p50/p95 | p50 降幅 | 逐码一致 | 整帧全对 | 自然文本全对 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 第 1–15 步的 Q/K/V/O | 195.705/202.575 ms | 165.062/169.550 ms | 15.66% | 411/1440 | 0/96 | 0/20 |
+| 第 11–15 步的 Q/K/V/O | 194.577/200.665 ms | 184.035/193.125 ms | 5.42% | 1155/1440 | 3/96 | 1/20 |
+| 第 2–15 步的 Q | 193.931/200.613 ms | 187.386/195.404 ms | 3.37% | 729/1440 | 12/96 | 4/20 |
+
+三项的 W8 A/A 均匹配 96/96 帧，候选与基线的 94 项原生输入输出编码也逐项一致。帧尾方案的首次失配大多发生在第 11–15 步。前十步使用相同文件哈希，但前缀 29 有一次首个 code 差异，另外两次重复的首十步一致。保留这次测量并记录其独立 Context，当前未定位该次差异。Q 投影方案的首次失配最早在第 2 步。全 attention 的速度收益最大，三项均未通过逐帧精度门槛。 [三档对照总表](../../runs/qwen3-tts-0.6b/htp-mixed-w4/policy-summary.json) · [帧尾逐帧记录](../../runs/qwen3-tts-0.6b/htp-mixed-w4/tail-five/frames.csv)
+
 ### 复跑
 
 用同一模型版本和残差 embedding，复用历史 W8A16 prefill 和第一个单 token CP 步。剩余 DLC 可从以下单步 ONNX 导出。 `work` 中准备原实验的 `calibration.npy`、`holdouts.npy` 和逐层加性 `attention-mask.npy`。
@@ -238,6 +250,14 @@ done
 ```
 
 比较单图时加入 `--candidate "$fused_dlc"`。同一个 Android 进程轮换运行单图与两组 15 次查表基线，逐码对照，并为每个失配帧记录首次偏离的 codebook。候选使用 O3 时加入 `--candidate-opt 3`。使用含中间输出的诊断图时，可用 `--dump-buffers` 在计时后记录真实的图边界张量。
+
+要测混精度分步，按步骤生成选择性编码，再转换成 DLC。`step_w8` 使用原 2.0.0 编码，`step_w4` 使用对应步骤的原生布局 1.0.0 编码。默认选择四种投影，加入 `--projections q_proj` 只选择 Q。用 `--candidate-dlcs "${mixed_steps[@]}"` 将选好的步骤链加入同进程对照。只替换帧尾时，在候选前几步沿用原 W8 DLC。
+
+```bash
+.venv/bin/python -m scripts.select_qwen_cp_w4_weights \
+  --model "$step_onnx" --w8-encodings "$step_w8" --w4-encodings "$step_w4" \
+  --output "$work/step-mixed.encodings"
+```
 
 复跑第一处 K/V 诊断时，将 `replay_source` 指向具有 `decode1/bridge_keys` 和 `decode1/bridge_values` 输出的三步诊断图。`selected_prefixes` 必须与 `buffers` 对应，`replay_onnx` 和源图放在同一目录。用下述入口生成模型和输入。用 `replay.encodings` 转换为 W8A16 后，通过 `scripts.time_qwen_cp_dlc_android --feeds "$out/replay-inputs.npz"` 采集 code 和两组 logits。前一半输入使用分步 K/V，后一半使用旧单图 K/V。
 
