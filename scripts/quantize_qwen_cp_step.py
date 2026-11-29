@@ -99,6 +99,9 @@ def main():
     cli.add_argument("--weight-bits", type=int, choices=(4, 8), default=8)
     cli.add_argument("--w4-pattern", default="",
                      help="Regex on MatMul node names whose weight stays 4-bit when --weight-bits is 8")
+    cli.add_argument("--adascale-iterations", type=int, default=0,
+                     help="AdaScale knowledge-distillation iterations per decoder block (0 disables)")
+    cli.add_argument("--adascale-model", default="qwen3", help="AdaScale model config key")
     cli.add_argument("--adaround-iterations", type=int, default=0,
                      help="AdaRound weight-rounding iterations per layer (0 disables)")
     cli.add_argument("--adaround-pattern", default="MatMul$", help="Regex on op names to round")
@@ -202,6 +205,20 @@ def main():
             calibration_feeds = read_feeds(args.work, calibration, masks, split)
         sim.compute_encodings(lambda session, data: [session.run(None, feed) for feed in data],
                               calibration_feeds)
+    if args.adascale_iterations:
+        import time
+        from aimet_onnx.adascale.adascale_optimizer import AdaScale, adascale_model_config_dict
+        from aimet_onnx.llm_topology import analyze_llm_topology
+        if not args.calibrate:
+            raise SystemExit("AdaScale needs the calibration feeds (--calibrate)")
+        topology = analyze_llm_topology(onnx.load(args.model, load_external_data=True), args.adascale_model)
+        blocks = getattr(topology, "decoder_blocks", None)
+        print(f"adascale: model {args.adascale_model}, blocks {len(blocks) if blocks else 'unknown'}")
+        started = time.time()
+        AdaScale.apply_adascale(sim, calibration_feeds, adascale_model_config_dict[args.adascale_model],
+                                num_iterations=args.adascale_iterations, topology=topology)
+        print(f"adascale: {args.adascale_iterations} iterations, {time.time() - started:.0f}s")
+
     if args.adaround_iterations:
         import re
         import time
