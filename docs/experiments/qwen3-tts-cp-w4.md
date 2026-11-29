@@ -1,18 +1,16 @@
 # Qwen3-TTS Code Predictor 4 位权重(W4)实验记录
 
-记录 0.6B Base Code Predictor(CP)在 HTP 上做 4 位权重的结论、复现步骤与已知坑。
-当前设备是 SM6650(Hexagon V73)+ QAIRT 2.50.40,W4 在这里**不可执行**;算法侧(AdaRound)
-已经验证成立。本文用于换到 v81(SM8850)时直接照着重跑。
+记录 0.6B Base Code Predictor（CP）在 HTP 上使用 4 位权重的实测。当前设备 SM6650（Hexagon V73）和 QAIRT 2.50.40 支持 `sFxp_8` 张量承载逐通道 4 位编码，并能准备紧凑的 HTP Context。`--pack_4_bit_weights` 输出的显式 `sFxp_4` DLC 在组图阶段被拒。 [Seq-MSE 同权重复测](#36-seq-mse-的-sm6650-复验)
 
 ## 1. 一句话结论
 
 - **算法成立**:AdaRound 4 位权重在 teacher-forcing 下逐码 924-932/960(96-97%),W8 是 943-960;
   音频 ASR 能完整转写,朴素 4 位只能转出 "Hello!"。
-- **设备不可执行**:SM6650/V73 + QAIRT 2.50.40 在“建 4 位张量”阶段就拒绝:
+- **显式 4 位张量被拒**:SM6650/V73 + QAIRT 2.50.40 在“建 `sFxp_4` 张量”阶段就拒绝:
   `QnnDsp <E> exits with 7004, tensor parameters not supported` /
   `QNN_TENSOR_ERROR_INVALID_TENSOR_PARAM`。与算子形态(FC、1x1/1x2/3x3 Conv)、
   量化模式(每通道/块)、转换目标(默认、SM8650)都无关。
-- **可交付现状**:W8A16 单图 186.4 ms / 逐码 1267-1440;W8A16 15 步分步链 195 ms / 1155-1267。
+- **分步部署路径**。保留 Seq-MSE 的逐通道 W4 权重，在转换时采用已验证分步链的 A16 编码。单步已与 CPU Seq-MSE 匹配 12/12 个 code。 [Seq-MSE 同权重复测](#36-seq-mse-的-sm6650-复验)
 
 ## 2. 环境
 
@@ -164,6 +162,19 @@ FullyConnected 的 4bit 符号为 0。
 - ExecuTorch QNN 量化指南:`use_16a4w`(4 位每通道)min arch V68;`use_16a4w_block`(LPBQ)min arch V73。
 - Qualcomm 支持论坛:"Qnn FullyConnected not support LPBQ"(QNN 2.41)。
 - “Linear 转 Conv2d”的详细实践是 Apple ANE 的文章,不是 QNN;但数学等价本身成立(1x1 Conv = 加权 MatMul)。
+
+### 3.6 Seq-MSE 的 SM6650 复验
+
+将已经用于 CPU 听感实验的 Seq-MSE 权重回写到同一个解码步 ONNX。以同一份 1.0.0 编码分别生成显式打包和未打包 DLC。两份都保留 36 个逐通道 4 位权重和 A16 激活。
+
+| 产物 | 编译产物 | SM6650 结果 |
+| --- | --- | --- |
+| 带 `--pack_4_bit_weights` | 43.1 MB DLC、36 个 `sFxp_4` 权重 | Android 组图失败。按 SM6650/V73 配置离线准备也以 `7004` 拒绝 `sFxp_4` |
+| 不加打包参数 | 83.4 MB DLC、36 个 `sFxp_8` 权重，编码为 4 位 | Android 可执行，且可离线生成 42.0 MB O3 Context。等价 W8 Context 为 82.3 MB |
+
+未打包的 Seq-MSE DLC 用训练导出的 A16 编码时，12 条留出输入只匹配 CPU Seq-MSE **1/12** 个 code。保留同一份 Seq-MSE W4 权重和 4 位编码，改用既有 HTP 分步的 A16 激活编码后，单步提高到 **12/12**，相对 FP32 为 **7/12**。对齐版普通 NetRun 的 p50/p95 为 **6.882/7.781 ms**，logits 对 FP32 的平均绝对误差从 1.409 降至 0.812。这是带已知输入的单步精度检查，完整 15 次分步的反馈链与自由运行音频仍需验收。 [原打包设备日志](../../runs/qwen3-tts-0.6b/htp-seqmse-w4-support/packed/device.log) · [离线明确错误](../../runs/qwen3-tts-0.6b/htp-seqmse-w4-support/x86-packed-input/prepare.log) · [未打包 Context 回执](../../runs/qwen3-tts-0.6b/htp-seqmse-w4-support/context-comparison.json) · [对齐版计时](../../runs/qwen3-tts-0.6b/htp-seqmse-w4-support/aligned/timing.json)
+
+对齐版离线 O3 Context 在设备上也匹配 **12/12** 个 CPU Seq-MSE code。与同配置的 W8 O3 Context 相比，文件从 **82.34 MB** 降到 **41.99 MB**。用相同输入调用 `qnn-net-run --retrieve_context`，各自丢弃第一个样本，稳态中位时间从 **12.618 ms** 降到 **6.572 ms**。两次执行各自启动进程。分步扩展采用这一组合，保持整数 KV 交接并逐步验证各 codebook。 [对齐版离线真机回执](../../runs/qwen3-tts-0.6b/htp-seqmse-w4-support/aligned-context-comparison.json) · [Qualcomm INT4 算子说明](https://docs.qualcomm.com/bundle/publicresource/topics/80-63442-10/htp_guidelines_int4_weights.html)
 
 ## 4. 复现步骤
 

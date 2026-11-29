@@ -90,12 +90,12 @@ def main():
         env = ["env", f"LD_LIBRARY_PATH={remote}:/vendor/lib64",
                f"ADSP_LIBRARY_PATH={remote};/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp"]
         arms = [(label, f"arm-{label}.dlc") for label in arm_files]
+        perf = {"a": args.perf_a, "b": args.perf_b}
         steps = []
         for round_index in range(args.rounds):
             # Alternate the order every round so a monotonic thermal drift hits both arms.
             order = arms if round_index % 2 == 0 else list(reversed(arms))
-            perf = {"a": args.perf_a, "b": args.perf_b}
-        for label, dlc in order:
+            for label, dlc in order:
                 out = f"r{round_index}{label}"
                 extra = f"--config_file {configs[label]} " if label in configs else ""
                 if perf.get(label):
