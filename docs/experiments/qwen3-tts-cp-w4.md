@@ -2,6 +2,8 @@
 
 记录 0.6B Base Code Predictor（CP）在 HTP 上使用 4 位权重的实测。当前设备 SM6650（Hexagon V73）和 QAIRT 2.50.40 支持 `sFxp_8` 张量承载逐通道 4 位编码，并能准备紧凑的 HTP Context。`--pack_4_bit_weights` 输出的显式 `sFxp_4` DLC 在组图阶段被拒。 [Seq-MSE 同权重复测](#36-seq-mse-的-sm6650-复验)
 
+完整 15 步分步在 SM6650 上的 p50 降低 42.3%，逐帧一致和自由运行音频未通过。旧版 CPU Seq-MSE 音频的权重实际等同 FP32，已重新标注。 [整帧实测、音频与复跑](qwen3-tts-cp-seqmse-sm6650.md)
+
 ## 1. 一句话结论
 
 - **算法成立**:AdaRound 4 位权重在 teacher-forcing 下逐码 924-932/960(96-97%),W8 是 943-960;
@@ -292,27 +294,7 @@ SeqMSE 逐个权重扫编码候选(默认 20),最小化该层输出 MSE。它对
       --save-encodings "$chunk/decode-seqmse.encodings" \
       --reference "$chunk/decode-fp32-step1.npz" --output "$chunk/aimet-seqmse"
 
-回写权重并生成音频(自由运行;`--teacher` 是同一轨迹的对照):
-
-    PYTHONPATH=. .venv/bin/python -m scripts.patch_qwen_cp_weights \
-      --source runs/inbox/qwen3-tts-0.6b/code_predictor.onnx \
-      --weights "$chunk/decode-seqmse-weights.npz" \
-      --target runs/inbox/qwen3-tts-0.6b/code_predictor_seqmse.onnx
-
-    .venv/bin/python -m scripts.sample_qwen3_tts_audio --model-dir runs/inbox/qwen3-tts-0.6b \
-      --text "Hello, this is a short test of speech synthesis. The quick brown fox jumps over the lazy dog." \
-      --frames 36 --cp-model runs/inbox/qwen3-tts-0.6b/code_predictor_seqmse.onnx \
-      --out runs/qwen3-tts-0.6b/audio/pp-seqmse.wav
-
-    .venv/bin/python -m scripts.sample_qwen3_tts_audio --model-dir runs/inbox/qwen3-tts-0.6b \
-      --text x --cp-model runs/inbox/qwen3-tts-0.6b/code_predictor_seqmse.onnx \
-      --teacher runs/qwen3-tts-0.6b/audio/teachL.npz \
-      --out runs/qwen3-tts-0.6b/audio/pp-teachL-seqmse.wav
-
-要把它做成 15 步单图部署,仍按 4.3 的规则:**先 patch 源模型再重建**,不要直接 patch 单图;
-然后用 4.4/4.5 的编码与真机命令。
-
-验收判据(与 4.6 相同):ASR 完整转写 + `>6 kHz 能量` 与 FP32 相差 <0.01;数值上逐码 >=7/12、logits <=0.82。
+`--save-weights` 导出图内的 initializer。Seq-MSE 在这次实验中通过量化器更新 encoding，导出的浮点 initializer 仍等于原权重。旧版音频回写脚本直接复制这些值，生成的“Seq-MSE”轨迹实际使用 FP32 权重。完整分步实验读取同一份编码，在 CPU 对照图内显式取整并用真机闭环输出生成端上音频。 [更正记录和复跑入口](qwen3-tts-cp-seqmse-sm6650.md)
 
 组合:时间允许再叠 AdaRound(`--seqmse-candidates 20 --adaround-iterations 500 --adaround-pattern '_proj/MatMul
 
