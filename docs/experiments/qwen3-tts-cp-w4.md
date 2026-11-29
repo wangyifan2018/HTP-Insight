@@ -175,6 +175,18 @@ whisper-tiny 转写(16 kHz 重采样后再喂):
         ids = model.generate(feats, max_new_tokens=64)
     print(proc.batch_decode(ids, skip_special_tokens=True)[0])
 
+### 4.7 最小 4 位探针(换设备时第一步跑这个)
+
+    PYTHONPATH=. .venv/bin/python -m scripts.make_w4_probe_model --kind fc --target /tmp/probe_fc.onnx
+    rm -rf /tmp/probe && runs/aimet-env/bin/python -m scripts.quantize_qwen_cp_step --work /tmp/probe \
+      --model /tmp/probe_fc.onnx --feeds /tmp/probe_fc-feeds.npz --calibration-feeds /tmp/probe_fc-feeds.npz \
+      --calibrate --encoding-version 1.0.0 --weight-bits 4 --block-pattern 'w' \
+      --save-encodings /tmp/probe/w4.encodings --reference /tmp/probe/none.npz --output /tmp/probe/aimet || true
+    # 再按 4.4 的 docker 命令转换(把 --input_network/--output_path 换成探针)并跑 4.5
+
+判据:`qnn-net-run` 能 compose 并输出时间;失败信息会是 7004 / INVALID_TENSOR_PARAM。
+`--kind conv1x1|conv1x2|conv3x3` 可切换算子形态,`--block-size 32 --block-pattern w` 可切块量化。
+
 ## 5. 已知坑(都踩过)
 
 1. **AIMET 2.0.0 的 `int4` 会被 QAIRT 静默忽略**,必须用原生 1.0.0(`--encoding-version 1.0.0`)。
@@ -240,17 +252,3 @@ whisper-tiny 转写(16 kHz 重采样后再喂):
 | `scripts/ab_qwen_cp_dlc_android.py` | 同进程交替 A/B(消温升) |
 | `scripts/sample_qwen3_tts_audio.py` | Talker+CP+vocoder 生成 WAV(可切 FP32/W8/W4) |
 | `scripts/fetch_qwen_tts_embedding_rows.py` | 按 prompt 行取 1.2 GB 文本嵌入 |
-
-
-### 4.7 最小 4 位探针(换设备时第一步跑这个)
-
-    PYTHONPATH=. .venv/bin/python -m scripts.make_w4_probe_model --kind fc --target /tmp/probe_fc.onnx
-    rm -rf /tmp/probe && runs/aimet-env/bin/python -m scripts.quantize_qwen_cp_step --work /tmp/probe \
-      --model /tmp/probe_fc.onnx --feeds /tmp/probe_fc-feeds.npz --calibration-feeds /tmp/probe_fc-feeds.npz \
-      --calibrate --encoding-version 1.0.0 --weight-bits 4 --block-pattern 'w' \
-      --save-encodings /tmp/probe/w4.encodings --reference /tmp/probe/none.npz --output /tmp/probe/aimet || true
-    # 再按 4.4 的 docker 命令转换(把 --input_network/--output_path 换成探针)并跑 4.5
-
-判据:`qnn-net-run` 能 compose 并输出时间;失败信息会是 7004 / INVALID_TENSOR_PARAM。
-`--kind conv1x1|conv1x2|conv3x3` 可切换算子形态,`--block-size 32 --block-pattern w` 可切块量化。
-

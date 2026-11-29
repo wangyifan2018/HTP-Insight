@@ -1,4 +1,5 @@
 # Qwen3-TTS 0.6B Code Predictor 单图实验
+> W4 的完整结论、复现步骤与 v81 清单见 [qwen3-tts-cp-w4.md](qwen3-tts-cp-w4.md)。
 
 ## 依赖与改动
 
