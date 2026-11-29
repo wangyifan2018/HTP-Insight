@@ -460,14 +460,18 @@ AdaRound 确实带来可测收益(模拟 logits −16%、逐码 3→6;设备 −
 
 在单步解码图上逐组把权重降到 4 位(其余保持 8 位),用同一批留出前缀量 Q/DQ:
 
-### HTP 电源档位:没有隐藏的降频
+### 音频验证链路(W8 / W4 可听样本)
 
-`qnn-net-run` 支持 `--perf_profile`,实测同一 DLC(五步分组,12 帧):
+从 pinned 仓库补齐 `vocoder.onnx`(+456 MB 权重)、`talker_decode.onnx`、`cp_codec_embedding_14.npy`;`talker_decode.onnx.data` 与 `talker_prefill.onnx.data` 前 1 MB 哈希一致,软链复用,省掉 1.77 GB 下载。`text_embedding.npy` 有 1.24 GB,按 `128 + id*8192` 的 Range 请求只取 prompt 用到的行(27 行)。
 
-| 档位 | p50 | p95 |
-| --- | ---: | ---: |
-| 默认 | 61.59 ms | 63.16 ms |
-| `burst` | 61.74 ms | 64.31 ms |
-| `high_power_saver` | 61.70 ms | 63.72 ms |
+新增 `scripts/sample_qwen3_tts_audio.py`(Talker prefill/decode + 15 步 CP + vocoder,直接写 16-bit PCM)与 `scripts/fetch_qwen_tts_embedding_rows.py`;CP 权重按每通道对称取整可切 FP32/W8/W4。同一文本、同一 speaker embedding 生成 2.88 s 音频:
 
-三者无差异(`sustained_high_performance` 被该工具判为非法值)。也就是说 DSP 没有跑在省电档,5.5 GB/s 是这条权重访问模式的实际带宽,不是调频能补的 20%。
+| CP 权重 | 闭环逐码 vs FP32(36 帧 ×16) | 整帧全等 | 频谱平坦度 |
+| --- | ---: | ---: | ---: |
+| FP32 | 576/576 | 36/36 | 0.143 |
+| W8 每通道 | 26/576 | 1/36 | 0.110 |
+| W4 每通道 | 2/576 | 0/36 | 0.197 |
+
+**口径提醒**:这是 36 帧**闭环**连续生成——每帧的 15 个 code 会回灌进 Talker 的下一帧输入,误差逐帧放大;之前的 1267/1440 是**逐帧开环**(每帧从同一 Talker 前缀出发)。所以闭环逐码迅速归零不代表音频坏,反而说明逐码一致率不是音频质量的好代理。
+
+**已知限制**:该仓库是 Base(声音克隆)模型,本地没有参考音频,`speaker_ids.json` 也是空的,所以用了固定的随机 speaker embedding;三段音频音色是任意的(三段相同),只用于对比三种权重的差异。有真实参考音频时可以用 `speaker_encoder.onnx` 生成 embedding 重跑。
