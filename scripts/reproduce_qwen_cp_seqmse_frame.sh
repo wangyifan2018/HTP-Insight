@@ -38,7 +38,7 @@ if [[ "$phase" == "build" ]]; then
   onnx=("$models/cp_step01_chunked.onnx" "$models/cp_decode1_emb.onnx")
   encodings=("$step/step-w8a16-tails.encodings" "$step/decode-emb-vsrc.encodings")
   dlcs=("$step/step-w8a16-tails.dlc" "$step/decode1-emb-vsrc.dlc")
-  for n in {03..15}; do
+  for n in $(seq -w 3 15); do
     onnx+=("$models/cp_group_${n}_${n}.onnx")
     encodings+=("$frame/group_${n}_${n}.aligned.encodings")
     dlcs+=("$frame/group_${n}_${n}.dlc")
@@ -46,7 +46,8 @@ if [[ "$phase" == "build" ]]; then
   "$python" -m scripts.build_qwen_cp_seqmse_frame \
     --sdk "${QAIRT_SDK_ROOT:?Set QAIRT_SDK_ROOT}" --output "$out" \
     --models "${onnx[@]}" --w8-encodings "${encodings[@]}" --w8-dlcs "${dlcs[@]}" \
-    --seqmse-encodings "$step/decode-seqmse.encodings" --seqmse-weights "$step/decode-seqmse-weights.npz"
+    --seqmse-encodings "$step/decode-seqmse.encodings" --seqmse-weights "$step/decode-seqmse-weights.npz" \
+    ${CP_W8_STEPS:+--w8-steps "$CP_W8_STEPS"}
 elif [[ "$phase" == "report" ]]; then
   if [[ ! -s "$out/cpu-reference-rounded.npz" ]]; then
     "$python" -m scripts.reference_qwen_cp_frame --model-dir "$models" --cp-model "$models/code_predictor.onnx" \

@@ -15,7 +15,11 @@ from htp_insight.core import atomic_write, encode
 from scripts.fuse_qwen3_tts_cp import STEPS
 
 
-def build_inputs(models, w8_paths, seqmse, weights_path, output):
+def parse_steps(text):
+    return {int(value) for value in str(text).split(",") if value.strip()}
+
+
+def build_inputs(models, w8_paths, seqmse, weights_path, output, w8_steps=frozenset()):
     selected = {row["name"]: row for row in seqmse["param_encodings"]}
     if len({path.resolve().parent for path in models}) != 1:
         raise ValueError("All step descriptors must share a directory with their external weights")
@@ -42,6 +46,10 @@ def build_inputs(models, w8_paths, seqmse, weights_path, output):
     else:
         linked_blob.symlink_to(os.path.relpath(weight_blob, linked_blob.parent))
     for step, (model, w8_path) in enumerate(zip(models, w8_paths), 1):
+        if step in w8_steps:
+            # Keep this step on its W8 baseline weights and encodings.
+            yield None, None
+            continue
         graph = onnx.load(model, load_external_data=False)
         target = model.with_name(f"{model.stem}.{output.name}-{step:02d}.onnx")
         head = f"head_{step - 1}"
@@ -136,6 +144,8 @@ def build_contexts(args, pairs, w8_dlcs):
 
     def candidate(entry):
         step, (source, overrides) = entry
+        if source is None:
+            return compile_context(w8_dlcs[step - 1], output / f"seqmse-{step:02d}")
         dlc = output / f"seqmse-{step:02d}.dlc"
         run([*container(args.arm_image, {"LD_LIBRARY_PATH": arm_lib, "PYTHONPATH": "/opt/qairt/lib/python",
                                         "QNN_SDK_ROOT": "/opt/qairt", "QAIRT_SDK_ROOT": "/opt/qairt"}),
@@ -163,6 +173,7 @@ def build_contexts(args, pairs, w8_dlcs):
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--w8-steps", default="", help="Comma separated step numbers kept on W8")
     for option in ("sdk", "seqmse-encodings", "seqmse-weights", "output"):
         cli.add_argument(f"--{option}", type=Path, required=True)
     for option in ("models", "w8-encodings", "w8-dlcs"):
@@ -175,7 +186,8 @@ def main():
         cli.error(f"--jobs must be between 1 and {STEPS}")
     args.output.mkdir(parents=True, exist_ok=True)
     pairs = list(build_inputs(args.models, args.w8_encodings,
-                              json.loads(args.seqmse_encodings.read_bytes()), args.seqmse_weights, args.output))
+                              json.loads(args.seqmse_encodings.read_bytes()), args.seqmse_weights,
+                              args.output, parse_steps(args.w8_steps)))
     build_contexts(args, pairs, args.w8_dlcs)
 
 
