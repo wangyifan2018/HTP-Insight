@@ -97,6 +97,8 @@ def main():
                      help="Disable weight quantization to separate weight from activation error")
     cli.add_argument("--disable-quant", default="", help="Regex of activation quantizers to leave in FP32")
     cli.add_argument("--weight-bits", type=int, choices=(4, 8), default=8)
+    cli.add_argument("--block-size", type=int, default=0,
+                     help="Block-wise weight scales (LPBQ) for MatMul weights, e.g. 32")
     cli.add_argument("--activation-bits", type=int, choices=(8, 16), default=16,
                      help="Activation bit width; 8 enables the int8 HTP path")
     cli.add_argument("--quant-scheme", choices=("min_max", "tf_enhanced"), default="min_max",
@@ -137,6 +139,18 @@ def main():
     param = "int4" if args.weight_bits == 4 else "int8"
     sim = QuantizationSimModel(onnx.load(args.model, load_external_data=True), dummy_input=inputs,
                                param_type=param, activation_type=activation, quant_scheme=scheme)
+    blocked = 0
+    if args.block_size:
+        import re
+        pattern = re.compile(r"onnx::MatMul")
+        for name in sim.param_names:
+            if pattern.search(name):
+                sim.qc_quantize_op_dict[name]._enable_blockwise_quantization(args.block_size)
+                blocked += 1
+        if not blocked:
+            raise SystemExit("--block-size matched no MatMul weight quantizer")
+        print(f"block-wise weights: {blocked} tensors at block {args.block_size}")
+
     if args.fp16_quant:
         import re
         pattern = re.compile(args.fp16_quant)
@@ -236,7 +250,7 @@ def main():
         "code_matches": sum(case["code_matches"] for case in cases),
         "code_count": sum(case["code_count"] for case in cases),
         "setting_mismatches": len(mismatches), "unquantized_rows_dropped": dropped,
-        "disabled_quantizers": disabled,
+        "disabled_quantizers": disabled, "block_size": args.block_size,
         "layers_tapped": layers, "cases": cases,
     }
     (args.output / "numeric.json").write_text(json.dumps(document, indent=2))

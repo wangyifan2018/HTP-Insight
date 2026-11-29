@@ -31,12 +31,14 @@ def main():
                            "scale": list(scale), "offset": [-int(z) for z in zeroes],
                            "enc_type": "PER_CHANNEL"})
         else:
-            entry = {"name": row["name"], "bw": bits, "dtype": "INT",
-                     "is_sym": zero is None or zero == 1 << (bits - 1),
-                     "scale": [scale], "offset": [-(zero or 0)], "enc_type": "PER_TENSOR"}
-            if zero is None:
-                entry["is_sym"] = True
-            activations.append(entry)
+            # AIMET marks unsigned activations asymmetric with the zero point in
+            # the offset, even when the zero point is 0; only int8/int4 weights
+            # are symmetric.
+            unsigned = row["output_dtype"].startswith("uint")
+            activations.append({"name": row["name"], "bw": bits, "dtype": "INT",
+                                "is_sym": not unsigned,
+                                "scale": [scale], "offset": [-(zero or 0)],
+                                "enc_type": "PER_TENSOR"})
     atomic_write(args.target, encode({"version": "1.0.0", "activation_encodings": activations,
                                       "param_encodings": params}))
     widths = {}
