@@ -407,3 +407,17 @@ CPU 模拟里块量化确实更准(block-32 的 logits 1.50、逐码 17/60,per-c
 曲线很陡:只要 FFN 里有一处 4 位,逐码就从约 38 掉到 12。原因是代码链式传递——前 5 步里任一 code 变化都会改变后续所有步的输入,`down_proj` 又直接进残差。所以在 per-channel 4 位这条路上拿不到「−20% 且逐码不退」的交点。
 
 能同时满足两者的只有**块量化 4 位**(模拟 logits 1.50、逐码 17/60,仍不及 W8A16,但明显好于 per-channel 2.16),它在设备上卡在 finalize(1002);这是下一步唯一值得投入的堵点。
+
+### 块量化 4 位在 runtime 侧不支持(证据)
+
+SM6650 上给块量化 DLC 抓 logcat,失败点很明确:
+
+```
+tcm_migration.cc:2217::ERROR:no properties registered for q::QNN_FullyConnected_w_blk_scale
+graph_prepare.cc:4125::ERROR:Oops: Could not prepare op with id 0x1e68900000071
+QnnDsp <E> Failed to finalize graph (id: 1) with err 1002
+```
+
+即转换器已经产出 `FullyConnected` + block scale 的算子类,但这个 QAIRT 2.50.40 的 HTP prepare 没有为它注册 TCM 属性——不是配置能打开的开关。于是「4 位 + 块量化」这条唯一能兼顾精度的路在当前 SDK 上不可用;可执行的只剩 per-channel 4 位,而它在选择性实验里精度掉得太狠(见上表)。
+
+当前可落地的最好结果是 **W8A16 单图 186.4 ms(−4.28%)**;要到 ≤155 ms 必须接受 per-channel 4 位的精度损失,或改用**按步混合精度**(前若干步保持 W8A16、后续步 4 位),后者能把精度损失限制在帧尾。
