@@ -460,27 +460,20 @@ AdaRound 确实带来可测收益(模拟 logits −16%、逐码 3→6;设备 −
 
 在单步解码图上逐组把权重降到 4 位(其余保持 8 位),用同一批留出前缀量 Q/DQ:
 
-### 4 位权重在 SM6650 上的真正限制:只有卷积有 4 位内核
+### 最小复现:单个 MatMul 的 4 位模型也起不来
 
-把打包版 DLC 拿到设备上重试,logcat 给出明确原因:
+为了排除“图太大/算子组合特殊”的可能,做了一个只有一层 `MatMul`(1024×1024)的模型,用同一套 AIMET 4 位校准 + `--pack_4_bit_weights` 转换:
 
-```
-QnnDsp <E> exits with 7004, tensor parameters not supported
-tensorCreateGraphTensor failed: QNN_TENSOR_ERROR_INVALID_TENSOR_PARAM
-```
+| 模型 | DLC | 设备 |
+| --- | ---: | --- |
+| 单 MatMul,4 位打包 | 563 KB | **`createGraphsFromIrGraph failed`**(与 15 步单图完全相同的失败) |
 
-再查 DSP skel(`libQnnHtpV73Skel.so`)的符号表:
+结合 skel 符号(4 位 `pack_4bit_weights` 只存在于 `ConvLayer`)与设备报错 `tensor parameters not supported`,结论确定:**QAIRT 2.50.40 在 SM6650/V73 上没有 4 位 FullyConnected 内核**,与模型大小、图结构、编码 schema、AdaRound 质量都无关。
 
-- `pack_4bit_weights` 的符号全部挂在 **ConvLayer** 上(`ConvLayer.v73.opt.pack_4bit_weights` 等);
-- 与 `FullyConnected` 同时出现的 `4bit` 符号数量为 **0**。
+这条结论同时封死了目标里两条路线:AdaRound-4bit 直接部署、以及回退的“分层混合精度”(它也要用 4 位 FC)。
 
-也就是说,QAIRT 2.50.40 在 V73 上只实现了**卷积**的 4 位权重内核,FullyConnected/MatMul 的 4 位根本不被支持。这解释了全部现象:
+可交付结论:
 
-| 现象 | 解释 |
-| --- | --- |
-| 打包 4 位 `sFxp_4` 起图失败 `INVALID_TENSOR_PARAM` | HTP 没有 FC 的 4 位张量参数 |
-| 不打包 4 位能跑、但逐码 2/180 | 它其实是 8 位容器 + 4 位 scale,数值错误 |
-| 块量化 4 位 finalize 失败 | 同一个缺口(`FullyConnected_w_blk_scale` 无属性) |
-| 所有设备 4 位结果比 CPU Q/DQ 差 1.4–1.5× | 设备侧根本不是真 4 位计算 |
-
-所以 AdaRound-4bit 虽然在 CPU 上把逐码拉到 96–97%,**在这台设备上无法落地**;它的回退方案“分层混合精度”同样依赖 4 位 FC,也被同一个缺口挡住。可交付的仍是 W8A16 分步链(约 195 ms、逐码 1155–1267/1440)与 W8A16 单图(186.4 ms、1267/1440)。
+- 精度侧:AdaRound-4bit 在 CPU teacher-forcing 下达到 924–932/960(96–97%),与 W8 的 943–960 只差 2–3 个点——**算法是成立的**;
+- 速度侧:4 位在设备上无法执行,因此拿不到 ~100 ms;W8A16 单图 186.4 ms(1267/1440)、分步链 195 ms(1155–1267/1440)仍是唯一可交付点;
+- 要拿到 4 位收益,需要换一个实现了 4 位 FC 内核的 HTP runtime / op-package,或等 SDK 更新。
