@@ -35,24 +35,29 @@ TAP_SUFFIXES = (
 )
 
 
-def encodings_from_1p0(document):
+def encodings_from_1p0(document, shapes=None):
     """Map a 1.0.0 encodings document onto the 2.0.0 rows the loader expects."""
     rows = []
-    for row in document["param_encodings"] + document["activation_encodings"]:
-        bits = row["bw"]
-        dtype = {4: "int4", 8: "int8"}.get(bits, "int16" if row.get("is_sym") else "uint16")
-        scale = row["scale"]
-        offset = row["offset"]
-        entry = {"name": row["name"], "output_dtype": dtype,
-                 "y_scale": scale if len(scale) > 1 else scale[0]}
-        zero = [-value for value in offset]
-        if len(zero) > 1:
-            entry["y_zero_point"] = zero
-        elif zero[0] != 0:
-            entry["y_zero_point"] = zero[0]
+    for row in document['param_encodings'] + document['activation_encodings']:
+        bits = row['bw']
+        dtype = {4: 'int4', 8: 'int8'}.get(bits, 'int16' if row.get('is_sym') else 'uint16')
+        scale = row['scale']
+        offset = row['offset']
+        entry = {'name': row['name'], 'output_dtype': dtype,
+                 'y_scale': scale if len(scale) > 1 else scale[0]}
+        if not row.get('is_sym'):
+            zero = [-value for value in offset]
+            if len(zero) > 1:
+                entry['y_zero_point'] = zero
+            elif zero[0] != 0:
+                entry['y_zero_point'] = zero[0]
         if len(scale) > 1:
-            entry["axis"] = 1 if row.get("enc_type") == "PER_CHANNEL" and len(scale) > 1 and \
-                row["name"] in {item["name"] for item in document["param_encodings"]} else 1
+            entry['axis'] = 1
+            dims = (shapes or {}).get(row['name'])
+            if dims:
+                matches = [index for index, dim in enumerate(dims) if dim == len(scale)]
+                if matches:
+                    entry['axis'] = 1 if 1 in matches else matches[0]
         rows.append(entry)
     return rows
 
@@ -216,7 +221,9 @@ def main():
         # (Reshape views); the 2.0.0 loader rejects those names outright.
         document = json.loads(Path(args.encodings).read_bytes())
         if document.get("version") == "1.0.0":
-            document = {"version": "2.0.0", "encodings": encodings_from_1p0(document)}
+            float_model = onnx.load(args.model, load_external_data=False)
+            shapes = {tensor.name: list(tensor.dims) for tensor in float_model.graph.initializer}
+            document = {"version": "2.0.0", "encodings": encodings_from_1p0(document, shapes)}
         known = set(sim.qc_quantize_op_dict)
         kept = [row for row in document["encodings"] if row["name"] in known]
         dropped = len(document["encodings"]) - len(kept)
