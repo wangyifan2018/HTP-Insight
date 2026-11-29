@@ -118,6 +118,21 @@ SmoothQuant 的思路是把激活的离群值迁到权重:y = (x/s)·(W·s)。�
 
 SeqMSE 既更准又快一个数量级,应该作为 4 位流程的默认第一步;AdaRound 可以叠加在其后。
 
+
+### SeqMSE 的音频(官方后处理,36 帧)
+
+| 设定 | 变体 | >6 kHz 能量 | ASR |
+| --- | --- | ---: | --- |
+| teacher | FP32 | 0.083 | 整句正确 |
+| teacher | 朴素 W4 | 0.134 | 整句正确(高频明显) |
+| teacher | AdaRound W4 | 0.080 | 整句正确 |
+| teacher | **SeqMSE W4** | **0.083** | 整句正确 |
+| teacher | SeqMSE + AdaRound | **0.068** | 整句正确 |
+| 自由运行 | **SeqMSE W4** | **0.083** | 整句正确 |
+| 自由运行 | SeqMSE + AdaRound | 0.101 | 整句正确 |
+
+SeqMSE 的 4 位音频在**自由运行**下高频能量 0.083,与 FP32 完全一致;朴素 W4 是 0.134。SeqMSE + AdaRound 在 teacher-forcing 下最低(0.068),但自由运行时随内容分叉有所波动。
+
 ### 3.3 设备:4 位被拒的过程
 
 | 尝试 | 结果 |
