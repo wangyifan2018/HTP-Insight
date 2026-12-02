@@ -54,6 +54,12 @@ unzip -p "$ORT_ANDROID/ort.aar" jni/arm64-v8a/libonnxruntime.so > "$ORT_ANDROID/
   examples/audio_htp/android_graph.cpp \
   -L"$QAIRT_SDK_ROOT/lib/aarch64-android" -L"$ORT_ANDROID/lib" \
   -lQnnSystem -lonnxruntime -ldl -o "$WORK/android_graph"
+"$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android24-clang++" \
+  -O2 -std=c++17 -static-libstdc++ \
+  -I"$QAIRT_SDK_ROOT/include/QNN" -I"$ORT_ANDROID/headers" \
+  examples/audio_htp/android_audio_bench.cpp \
+  -L"$QAIRT_SDK_ROOT/lib/aarch64-android" -L"$ORT_ANDROID/lib" \
+  -lQnnSystem -lonnxruntime -ldl -o "$WORK/android_audio_bench"
 ```
 
 如果已有 `runs/audio-htp/android_graph` 和对应目录下的 `context.bin`，可以跳过下载、转换和编译，直接执行后两节的运行命令。下面的运行命令默认探测 ADB，必要时传入 `--adb`、`--serial`。所有权重、语音、编译产物和评估数据保存在 `runs/`。
@@ -203,6 +209,15 @@ cp "$zip_work/joiner/htp4w16/context.bin" "$zip_work/joiner/optimized/context.bi
 
 optimized 在 7 条（6 条正样本加静音）上 7/7 一致，argmax 247/247；baseline 7/7、argmax 246/247。decoder MAE 0.01799 -> 0.00360，joiner logit MAE 0.03740 -> 0.00219。按 320 ms 块折算 p50 12.22 -> 10.15 ms，joiner 调用 13.9 -> 8.0 次/块，Context 合计 5.34 -> 5.53 MB。详细表格和负对照见 [实测记录](../../docs/experiments/audio-htp.md)。
 
-## 实测结果
+## 真机端到端性能
+
+`android_audio_bench.cpp` 在 Android 进程内执行 CPU/HTP 图和 Zipformer KWS 解码；`scripts/benchmark_audio_android.py` 从真实音频生成特征、推送到设备、运行基准并汇总 JSON。设备侧时间覆盖完整每音频循环，宿主特征时间单列。
+
+- [Smart Turn 真机报告](../../docs/experiments/smart-turn-htp-realtime.md)
+- [Zipformer 真机报告](../../docs/experiments/zipformer-htp-realtime.md)
+
+报告里有完整的复跑命令。构建基准使用上面的 `android_audio_bench` 命令；脚本也支持 `--build --ndk "$ANDROID_NDK_ROOT"`。
+
+## 图级实测结果
 
 同机 CPU FP32 对照的完整表格和逐张量误差见 [真机验收数据](../../docs/experiments/audio-htp.md)。Smart Turn 的 HTP p50 为 23.16 ms，CPU FP32 为 246.89 ms，32/32 判定一致；Zipformer baseline 在 7 条上 7/7 一致、joiner argmax 246/247，优化版 7/7、argmax 247/247，320 ms 块估算 12.22 -> 10.15 ms。所有时延只覆盖设备端同步图调用。

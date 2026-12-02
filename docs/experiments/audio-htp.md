@@ -1,6 +1,6 @@
 # Smart Turn 和 Zipformer 在 SM6650 上的实测
 
-2026-12-03 在 HONOR MTN-AN80（SM6650、Hexagon V73、Android 16）使用 QAIRT 2.50.40.260831、ORT Android 1.23.2 单线程和 AIMET ONNX 2.44.0。CPU 运行原始模型的固定 batch-one ONNX。HTP 执行 W8A16 Context，即 8-bit 权重和 16-bit 激活。Device runner 在进程内保留模型和输入输出缓冲区。时延统计包含同步图调用，特征提取、宿主搜索、设备传输、解码器缓存查找和进程加载独立于该计时。 [权重、转换和运行说明](../../examples/audio_htp/README.md)
+2026-12-03 在 HONOR MTN-AN80（SM6650、Hexagon V73、Android 16）使用 QAIRT 2.50.40.260831、ORT Android 1.23.2 单线程和 AIMET ONNX 2.44.0。CPU 运行原始模型的固定 batch-one ONNX。HTP 执行 W8A16 Context，即 8-bit 权重和 16-bit 激活。Device runner 在进程内保留模型和输入输出缓冲区。时延统计包含同步图调用，特征提取、宿主搜索、设备传输、解码器缓存查找和进程加载独立于该计时。 [权重、转换和运行说明](../../examples/audio_htp/README.md) · [设备侧真实音频性能：Smart Turn](smart-turn-htp-realtime.md) · [Zipformer](zipformer-htp-realtime.md)
 
 ## Smart Turn v3.2
 
