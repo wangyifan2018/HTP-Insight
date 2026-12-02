@@ -10,11 +10,15 @@ from onnx import TensorProto, helper, numpy_helper
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    output = parser.parse_args().output
+    parser.add_argument("--elements", type=int, default=256, help="Number of contiguous U8 elements")
+    args = parser.parse_args()
+    if args.elements <= 0:
+        parser.error("--elements must be positive")
+    output = args.output
     output.mkdir(parents=True, exist_ok=True)
 
-    shape = (1, 1, 1, 256)
-    codes = np.arange(256, dtype=np.uint8).reshape(shape)
+    shape = (1, 1, 1, args.elements)
+    codes = np.resize(np.arange(256, dtype=np.uint8), args.elements).reshape(shape)
     codes.tofile(output / "input.raw")
     np.maximum(codes, 128).tofile(output / "expected.raw")
     scale = numpy_helper.from_array(np.array(0.125, dtype=np.float32), "scale")

@@ -46,6 +46,7 @@ def main():
     build.add_argument("--package", required=True, type=Path)
     build.add_argument("--target", action="append", required=True, help="htp_x86, htp_aarch64 or e.g. htp_v73")
     build.add_argument("--make", default="make", help="GNU Make executable")
+    build.add_argument("--rebuild", action="store_true", help="Recompile even when only compiler flags changed")
     build.add_argument("--define", action="append", default=[], metavar="NAME=VALUE",
                        help="Override a variable in the generated Makefile")
     args = parser.parse_args()
@@ -64,8 +65,9 @@ def main():
             env = os.environ.copy()
             env.update(QNN_SDK_ROOT=str(args.sdk.resolve()), QNN_INCLUDE=str(args.sdk.resolve() / "include/QNN"),
                        QNN_TARGET=str(args.sdk.resolve() / "lib"))
+            make = [args.make, *(["-B"] if args.rebuild else [])]
             for target in args.target:
-                subprocess.run([args.make, target, *args.define], cwd=args.package, env=env, check=True)
+                subprocess.run([*make, target, *args.define], cwd=args.package, env=env, check=True)
     except (OSError, ValueError, ElementTree.ParseError, RuntimeError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"{exc}\n")
 

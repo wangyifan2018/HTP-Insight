@@ -2,7 +2,31 @@
 
 #include <cstddef>
 
+#if defined(__hexagon__) && defined(__HVX__) && !defined(INSIGHT_RELU_SCALAR)
+#include <hexagon_types.h>
+#include <hvx_hexagon_protos.h>
+#endif
+
 namespace {
+
+void relu_u8(const uint8_t *input, uint8_t *output, std::size_t count, uint8_t zero) {
+  std::size_t index = 0;
+#if defined(__hexagon__) && defined(__HVX__) && !defined(INSIGHT_RELU_SCALAR)
+  constexpr auto width = sizeof(HVX_Vector);
+  const auto threshold = Q6_V_vsplat_R(static_cast<uint32_t>(zero) * 0x01010101u);
+  for (; count - index >= width; index += width) {
+    // Fixed-size copies let Clang emit unaligned HVX loads/stores without
+    // requiring alignment that QHPI's flat tensor signature does not promise.
+    HVX_Vector values;
+    __builtin_memcpy(&values, input + index, width);
+    const auto clamped = Q6_Vub_vmax_VubVub(values, threshold);
+    __builtin_memcpy(output + index, &clamped, width);
+  }
+#endif
+  for (; index < count; ++index) {
+    output[index] = input[index] < zero ? zero : input[index];
+  }
+}
 
 uint32_t execute(QHPI_RuntimeHandle *, uint32_t num_outputs, QHPI_Tensor **outputs,
                  uint32_t num_inputs, const QHPI_Tensor *const *inputs) {
@@ -26,9 +50,7 @@ uint32_t execute(QHPI_RuntimeHandle *, uint32_t num_outputs, QHPI_Tensor **outpu
   const auto *input = static_cast<const uint8_t *>(qhpi_tensor_raw_data(inputs[0]));
   auto *output = static_cast<uint8_t *>(qhpi_tensor_raw_data(outputs[0]));
   const auto zero = static_cast<uint8_t>(input_quant.zero_offset);
-  for (std::size_t index = 0; index < count; ++index) {
-    output[index] = input[index] < zero ? zero : input[index];
-  }
+  relu_u8(input, output, count, zero);
   return QHPI_SUCCESS;
 }
 

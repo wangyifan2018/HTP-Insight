@@ -61,8 +61,73 @@ qairt-dlc-info -i runs/custom-op/custom.dlc --dump_framework_trace \
 | Optrace 单次 HVX 操作，DSP cycles | 9574 | 45890 |
 | 复采的单次 HVX 操作，DSP cycles | 12259 | 46792 |
 
-Detailed 使用每版独立进程采集 110 次，丢弃首 10 次。NetRun 图执行口径包含工具与提交开销。Optrace 两轮分别以 1 次和 11 次执行启动，各导出一条可归因的 ReLU 操作实例。这些快照用于定位算子，端到端小幅变化需要进一步配对复测才能解释。自定义 kernel 当前采用基本逐元素循环，在两次 Optrace 中的成本均高于原生 kernel。
+Detailed 使用每版独立进程采集 110 次，丢弃首 10 次。NetRun 图执行口径包含工具与提交开销。Optrace 两轮分别以 1 次和 11 次执行启动，各导出一条可归因的 ReLU 操作实例。这些快照用于定位算子，端到端小幅变化需要进一步配对复测才能解释。首次验收使用逐元素标量实现，在两次 Optrace 中的成本均高于原生 kernel。
 
 - 原生 Detailed `profile-5c9c201c22f964625165f687`，自定义 Detailed `profile-1786391289c669bd3cc10727`。
 - 原生 Optrace `profile-681a6f4413c0e38fb4dd2f3b`，自定义 Optrace `profile-8598752c1aa23d8febb88b87`。自定义事件 `profile-8598752c1aa23d8febb88b87-e18` 的 HTP 类型为 `InsightReluPackage::InsightRelu`，QNN 名称为 `relu`，资源轨为 HVX。
 - 本地回执在 [runs/custom-op](../../runs/custom-op/)，Profile 工作区在 [runs/custom-op/workspace](../../runs/custom-op/workspace/)。
+
+## 创建算子优化对照
+
+`scripts.benchmark_qnn_op` 在相同输入、设备、SDK 和性能模式下，轮换运行原生或自定义候选。每次启动单独的进程并采集一次 Optrace。每个输出都用 native raw 参考逐字节核对，指定的 HTP 操作需要恰好匹配一条有效事件并具有 ONNX 归因。报告包含各轮 DSP cycles、资源轨、相对第一个候选的配对中位数，以及回到 Core Profile/Event 的 ID 和原始采集回执路径。
+
+先分别为各候选准备 Context 和对应 schematic。脚本接受以下结构，文件路径相对于实验 JSON，也可以使用绝对路径。
+
+```json
+{
+  "inputs": {"input": "input.raw"},
+  "expected_outputs": {"output_native.raw": "expected.raw"},
+  "variants": [
+    {
+      "name": "native",
+      "model_id": "model-<原生 ONNX 的 ID>",
+      "context": "native/context.bin",
+      "schematic": "native/builtin_schematic.bin",
+      "dlc": "builtin.dlc",
+      "framework_csv": "builtin-framework.csv",
+      "htp_op": "q::ReluMinMax"
+    },
+    {
+      "name": "hvx",
+      "model_id": "model-<自定义 ONNX 的 ID>",
+      "context": "hvx/context.bin",
+      "schematic": "hvx/custom_schematic.bin",
+      "dlc": "custom.dlc",
+      "framework_csv": "custom-framework.csv",
+      "htp_op": "InsightReluPackage::InsightRelu",
+      "op_packages": [
+        {
+          "library": "hvx/libQnnInsightReluPackage.so",
+          "provider": "InsightReluPackageInterfaceProvider"
+        }
+      ]
+    }
+  ]
+}
+```
+
+```sh
+.venv/bin/python -m scripts.benchmark_qnn_op runs/custom-op/benchmark.json \
+  --output runs/custom-op/benchmark-report.json --htp-arch v73 \
+  --sdk "$QAIRT_SDK_ROOT" --rounds 6 --perf-profile burst
+```
+
+示例源文件在 Hexagon 上默认启用 HVX，可用 `-DINSIGHT_RELU_SCALAR` 编译标量参照。单独保留两份 package 和各自的 Context 构建产物。对于生成的 V73 Makefile，可以用 `--define "HEXAGON_CXX_V73=$HEXAGON_CLANG -DINSIGHT_RELU_SCALAR" --rebuild` 重建标量版。输入生成器的 `--elements` 可调整张量大小，值按顺序循环覆盖 U8 编码范围。
+
+## HVX 向量化实测
+
+SM6650 / V73，QAIRT 2.50.40，Hexagon clang 19.0.07，`burst`。原生 ReLU、初始自定义标量 kernel、显式 HVX kernel 各采六轮，轮换进程启动顺序。每个尺寸、每轮、每版都逐字节匹配同一份 U8 参考。下表为指定 Optrace 操作的 DSP cycles 中位数。
+
+| U8 元素数 | 原生 `q::ReluMinMax` | 自定义标量 | 自定义 HVX | HVX 相对标量 |
+| ---: | ---: | ---: | ---: | ---: |
+| 256 | 10,020.5 | 46,824.5 | 32,655 | −30.3% |
+| 257 | 11,419 | 45,028 | 30,611 | −32.0% |
+| 16,384 | 10,315.5 | 810,142.5 | 40,889.5 | −95.0% |
+
+标量和向量候选保持相同 QHPI 接口和张量签名。两者都出现在 HVX 轨。用 `hexagon-llvm-objdump -d` 检查 `execute`，标量版每次迭代执行 `memub`、比较/选择、`memb`。向量版每次处理 128 个 U8 元素，生成 `vmemu`、`vmax` 和 `vmemu` 写回，剩余元素由标量循环处理。257 元素覆盖了非整向量长度。使用定长拷贝保留字节对齐支持，编译器生成的 `vmemu` 允许非对齐指针。 [Hexagon V73 HVX 手册](https://docs.qualcomm.com/doc/80-N2040-54/80-N2040-54_REV_AB_Qualcomm_Hexagon_V73_HVX_Programmers_Reference_Manual.pdf#page=108)
+
+16,384 元素时，标量版的周期随每元素工作量显著增加。显式向量化压低了这部分成本，保留下来的周期差距需要独立验证。原生 HTP 实现的内部指令、缓存和调度成本在现有证据中无法拆分。每次 Optrace 来自一个独立进程中的一次推理，这组周期用于单算子对照，模型端到端延迟需在目标模型中重新采样。
+
+另做六轮 256 元素配对探针，用编译时常量固定元素数和 zero-point。该探针在执行阶段只保留两次 raw 指针读取，编译器将两条向量迭代完全展开。通用向量版中位数为 34,745.5 cycles，固定配置为 16,883 cycles，逐字节校验全部通过。这项对照合并测量了元数据访问、校验和循环专门化的效果。固定配置仅保存在本地实验目录，仓库的向量实现继续从 QHPI 读取实际形状和量化编码。 [固定配置报告](../../runs/custom-op/optimization/256/fixed-report.json)
+
+本地结果包含 [256 元素](../../runs/custom-op/optimization/256/report.json)、[257 元素](../../runs/custom-op/optimization/257/report.json) 和 [16,384 元素](../../runs/custom-op/optimization/16384/report.json) 的报告，以及 [标量反汇编](../../runs/custom-op/toolchain/scalar.asm) 和 [HVX 反汇编](../../runs/custom-op/optimization/hvx.asm)。
