@@ -46,3 +46,7 @@ Optrace 需要传入 `--model model.bin --schematic model_schematic.bin`。使�
 这次短采样中位数下降，尾延迟上升。数值验证结果见之前使用 8 组输入的 [真机 A/B](experiments/android-tiny-htp-ab.md)。用同一 Baseline 的 Basic 和 Detailed 数据比较时，报告列出预热数、保留样本数、Profiling 级别和执行次数的差异。两侧分位数仍可查阅，相对变化标为不可用。
 
 [本地比较记录](../runs/verification/android-runner-comparison.json)
+
+## 自定义算子
+
+CLI 可以重复传入 `--op-package local.so:InterfaceProvider[:CPU|HTP]`。默认注册到 HTP。DLC 在线组图时可同时提供 Android host prepare 版和 Hexagon 执行版，离线 Context 的设备运行可指定 HTP 版。包文件名、注册目标、接口符号和 SHA-256 写入采集条件。参见 [SM6650 自定义算子复现与实测](experiments/qnn-custom-op.md)。

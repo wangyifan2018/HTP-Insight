@@ -1,0 +1,29 @@
+<OpDefCollection PackageName="InsightReluPackage" Domain="htp.insight" Version="1.0" UseQHPI="true">
+    <OpDefList>
+        <OpDef>
+            <Name>InsightRelu</Name>
+            <Description><Content>Elementwise maximum with zero.</Content></Description>
+            <Input>
+                <Name>input</Name>
+                <Mandatory>true</Mandatory>
+                <Datatype>BACKEND_SPECIFIC</Datatype>
+                <Shape><Rank>4D</Rank></Shape>
+            </Input>
+            <Output>
+                <Name>output</Name>
+                <Mandatory>true</Mandatory>
+                <Datatype>BACKEND_SPECIFIC</Datatype>
+                <Shape><Rank>4D</Rank></Shape>
+            </Output>
+            <SupportedBackend>HTP</SupportedBackend>
+        </OpDef>
+    </OpDefList>
+    <SupplementalOpDefList Backend="HTP">
+        <SupportedOps><OpName>InsightRelu</OpName></SupportedOps>
+        <SupplementalOpDef>
+            <Name>InsightRelu</Name>
+            <Input><Name>input</Name><Datatype>QNN_DATATYPE_UFIXED_POINT_8</Datatype><Datatype>QNN_DATATYPE_FLOAT_32</Datatype></Input>
+            <Output><Name>output</Name><Datatype>QNN_DATATYPE_UFIXED_POINT_8</Datatype><Datatype>QNN_DATATYPE_FLOAT_32</Datatype></Output>
+        </SupplementalOpDef>
+    </SupplementalOpDefList>
+</OpDefCollection>

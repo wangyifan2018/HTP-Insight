@@ -80,6 +80,21 @@ class AndroidRunner:
             raise ValueError(f"Input names must match ONNX inputs: {', '.join(graph.inputs)}")
 
         tools = self.tools(args.mode, is_dlc)
+        packages = []
+        package_names = {("CPU", tool.name) for tool in tools} | {("HTP", tool.name) for tool in tools}
+        for spec in getattr(args, "op_package", ()):
+            filename, _, registration = spec.partition(":")
+            provider, _, target = registration.partition(":")
+            target = target or "HTP"
+            path = Path(filename).resolve()
+            if (not re.fullmatch(r"[A-Za-z_]\w*", provider, re.ASCII) or target not in ("CPU", "HTP")
+                    or not re.fullmatch(r"[A-Za-z0-9_.+-]+\.so", path.name) or not path.is_file()):
+                raise ValueError("Use --op-package local.so:InterfaceProvider[:CPU|HTP]")
+            if (target, path.name) in package_names:
+                raise ValueError(f"Duplicate or reserved {target} library filename: {path.name}")
+            package_names.add((target, path.name))
+            packages.append((path, provider, target))
+
         for path in [*tools, *(p for p in (args.schematic, args.trace_dlc, args.framework_csv) if p is not None)]:
             if not path.is_file():
                 raise FileNotFoundError(f"Missing QAIRT component or evidence: {path}")
@@ -100,7 +115,7 @@ class AndroidRunner:
         if not TEMP_PATH.fullmatch(remote):
             raise RuntimeError("ADB returned an unexpected directory")
         try:
-            return self._run(core, args, work, remote, tools, device, model, inputs, is_dlc)
+            return self._run(core, args, work, remote, tools, device, model, inputs, is_dlc, packages)
         except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
             raise RuntimeError(f"{exc}\nCapture logs: {work}") from exc
         finally:
@@ -110,12 +125,25 @@ class AndroidRunner:
                 except (RuntimeError, OSError, subprocess.TimeoutExpired):
                     pass
 
-    def _run(self, core, args, work, remote, tools, device, model, inputs, is_dlc):
+    def _run(self, core, args, work, remote, tools, device, model, inputs, is_dlc, packages=()):
         def push(source, name):
             self.adb(["push", str(source), f"{remote}/{name}"])
 
         for tool in tools:
             push(tool, tool.name)
+        package_args = []
+        package_evidence = []
+        host_package_paths = []
+        dsp_package_paths = []
+        for index, (path, provider, target) in enumerate(packages):
+            directory = f"{remote}/package-{index}"
+            self.shell(["mkdir", directory])
+            self.adb(["push", str(path), f"{directory}/{path.name}"])
+            (dsp_package_paths if target == "HTP" else host_package_paths).append(directory)
+            package_args.append(":".join((path.name, provider, target)))
+            package_evidence.append({"library": path.name, "sha256": digest_file(path),
+                                     "interface_provider": provider,
+                                     "target": target})
         self.shell(["chmod", "755", f"{remote}/qnn-net-run", f"{remote}/qnn-profile-viewer"])
         version_output = self.shell([f"{remote}/qnn-net-run", "--version"], work / "versions.log")
         version = re.search(r"\bv2\.50\.\S+", version_output)
@@ -164,14 +192,17 @@ class AndroidRunner:
             if args.trace_dlc:
                 reader.extend(("--dlc", "./traceback.dlc"))
 
-        environment = [f"LD_LIBRARY_PATH={remote}:/vendor/lib64",
-                       f"ADSP_LIBRARY_PATH={remote};/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp"]
+        host_path = ":".join((remote, *host_package_paths, "/vendor/lib64"))
+        dsp_path = ";".join((remote, *dsp_package_paths, "/vendor/lib/rfsa/adsp", "/vendor/dsp/cdsp"))
+        environment = [f"LD_LIBRARY_PATH={host_path}", f"ADSP_LIBRARY_PATH={dsp_path}"]
         prefix = f"cd {shlex.quote(remote)} && "
         runner = ["env", *environment, "./qnn-net-run", "--backend", "./libQnnHtp.so", *model_args, *profile_args,
                   "--input_list", "./input_list.txt", "--output_dir", "./result", "--num_inferences", str(args.runs),
                   "--keep_num_outputs", "1", "--perf_profile", args.perf_profile, "--log_level", "info"]
         if args.native_io:
             runner.extend(("--use_native_input_files", "--use_native_output_files"))
+        if package_args:
+            runner.extend(("--op_packages", ",".join(package_args)))
         self.adb(["shell", prefix + shlex.join(runner)], work / "run.log")
 
         format, artifact_file = MODES[args.mode]
@@ -191,6 +222,8 @@ class AndroidRunner:
         }
         if compiled_id := getattr(args, "compiled_artifact_id", None):
             conditions["compiled_artifact_id"] = compiled_id
+        if package_evidence:
+            conditions["op_packages"] = package_evidence
         for label, path in (("schematic", args.schematic), ("trace_dlc", args.trace_dlc), ("framework_csv", args.framework_csv)):
             if path is not None:
                 conditions[label + "_sha256"] = digest_file(path)

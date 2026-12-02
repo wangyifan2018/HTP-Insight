@@ -24,6 +24,8 @@ def main():
     parser.add_argument("--warmup", type=int, default=10, help="Initial samples to discard from CSV latency calculations")
     parser.add_argument("--perf-profile", default="default")
     parser.add_argument("--native-io", action="store_true", help="Read/write native tensor encodings")
+    parser.add_argument("--op-package", action="append", default=[],
+                        help="Load local.so:InterfaceProvider[:CPU|HTP] (default HTP)")
     parser.add_argument("--schematic", type=Path)
     parser.add_argument("--trace-dlc", type=Path)
     parser.add_argument("--framework-csv", type=Path)
