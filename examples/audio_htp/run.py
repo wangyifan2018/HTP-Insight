@@ -140,7 +140,7 @@ def smart_turn(sessions, directory, repeats, labels, wavs):
     return result
 
 
-def zipformer(sessions, directory, repeats, samples, tokens, keywords, labels):
+def zipformer(sessions, directory, repeats, samples, tokens, keywords, labels, joiner_batch=1):
     cases = []
     vocabulary, unknown = keywords_from_file(tokens, keywords)
     shapes = {name: shape for name, (_, shape) in sessions[("cpu", "encoder")].inputs.items()}
@@ -154,14 +154,20 @@ def zipformer(sessions, directory, repeats, samples, tokens, keywords, labels):
         session = sessions[(backend, graph)]
         if backend == "cpu":
             return session.run(feed)
-        return htp_outputs(graph, feed, session.run(htp_feed(graph, feed)))
+        inputs = htp_feed(graph, feed)
+        padded = graph == "joiner" and joiner_batch > 1 and inputs["encoder_out"].shape[0] == 1
+        if padded:
+            inputs = {name: np.repeat(value, joiner_batch, axis=0) for name, value in inputs.items()}
+        outputs = htp_outputs(graph, feed, session.run(inputs))
+        return {name: value[:1] for name, value in outputs.items()} if padded else outputs
 
     for round_index in range(repeats + 1):
         for filename, frames in features:
             row = {"file": filename}
             for backend in (("cpu", "htp") if round_index % 2 == 0 else ("htp", "cpu")):
+                batch = joiner_batch if backend == "htp" else 1
                 row[backend] = detect(lambda graph, feed: execute(backend, graph, feed),
-                                      shapes, frames, vocabulary, unknown)
+                                      shapes, frames, vocabulary, unknown, joiner_batch=batch)
             if round_index == 0:
                 for session in sessions.values():
                     session.samples.clear()
@@ -197,7 +203,8 @@ def zipformer(sessions, directory, repeats, samples, tokens, keywords, labels):
     summary = {"cases": cases, "sequence_agreement": sum(c["cpu"] == c["htp"] for c in cases),
                "matched_input_clip": samples[0], "matched_input_errors": matching,
                "matched_input_timing": {name: timing(samples) for name, samples in paired_times.items()},
-               "joiner_argmax_agreement": {"matched": argmax_matches, "total": argmax_count}}
+               "joiner_argmax_agreement": {"matched": argmax_matches, "total": argmax_count},
+               "joiner_batch": joiner_batch}
     if labels:
         expected = json.loads(labels.read_text())
         for case in cases:
@@ -250,11 +257,17 @@ def main():
     if args.cpu_int8:
         files[("cpu_int8", "model")] = args.cpu_int8
     artifacts = {f"{backend}/{name}": digest_file(path) for (backend, name), path in files.items()}
+    joiner_batch = 1
     with device_graphs(runner, args.executable, args.ort_lib, args.output, files, args.threads) as sessions:
+        if args.example == "zipformer":
+            shape = sessions[("htp", "joiner")].inputs["encoder_out"][1]
+            joiner_batch = int(shape[0]) if len(shape) == 2 else 1
         comparison = (smart_turn(sessions, args.audio, args.repeats, args.labels, args.wav) if args.example == "smart_turn"
-                      else zipformer(sessions, args.audio, args.repeats, args.wav, args.tokens, args.keywords, args.labels))
+                      else zipformer(sessions, args.audio, args.repeats, args.wav, args.tokens, args.keywords, args.labels,
+                                     joiner_batch=joiner_batch))
         times = {f"{backend}/{name}": timing(session.samples) for (backend, name), session in sessions.items()}
     result = {"soc": "SM6650", "hexagon": "v73", "cpu_threads": args.threads, "graph_sha256": artifacts,
+              "joiner_batch": joiner_batch,
               "timing_scope": "resident Android graph execute, preallocated I/O, no transfers or feature extraction",
               "timing": times, "accuracy": comparison}
     atomic_write(args.output / "report.json", encode(result))

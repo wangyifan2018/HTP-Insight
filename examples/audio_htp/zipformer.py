@@ -25,8 +25,16 @@ def keywords_from_file(tokens_path, keywords_path):
     return keywords, tokens.get("<unk>")
 
 
-def detect(run, shapes, frames, keywords, unknown, beam=4, threshold=0.25):
-    """Run a fixed-batch prefix beam with one joiner call per hypothesis."""
+def _candidates(history, hypothesis, logits, beam):
+    normalized = logits - logits.max()
+    logprob = normalized - np.log(np.exp(normalized).sum())
+    return [(hypothesis.score + float(logprob[token]), history, hypothesis,
+             int(token), float(np.exp(logprob[token])))
+            for token in np.argsort(-logprob, kind="stable")[:beam]]
+
+
+def detect(run, shapes, frames, keywords, unknown, beam=4, threshold=0.25, joiner_batch=1):
+    """Run a fixed-batch prefix beam; batch HTP joiner calls when requested."""
     states = {name: np.zeros(shape, dtype=np.int64 if name == "processed_lens" else np.float32)
               for name, shape in shapes.items() if name != "x"}
     prefixes = {()}
@@ -42,19 +50,31 @@ def detect(run, shapes, frames, keywords, unknown, beam=4, threshold=0.25):
         out = run("encoder", {"x": frames[None, offset:offset + 45], **states})
         states = {name: out[f"new_{name}"] for name in states}
         for frame in out["encoder_out"][0]:
-            options = []
-            for history, hypothesis in active.items():
+            items = list(active.items())
+            decoders = []
+            for history, _ in items:
                 decoder_input = history[-2:]
                 if decoder_input not in projected:
                     projected[decoder_input] = run("decoder", {
                         "y": np.asarray([decoder_input], dtype=np.int64)})["decoder_out"]
-                logits = run("joiner", {"encoder_out": frame[None],
-                                       "decoder_out": projected[decoder_input]})["logit"][0]
-                normalized = logits - logits.max()
-                logprob = normalized - np.log(np.exp(normalized).sum())
-                for token in np.argsort(-logprob, kind="stable")[:beam]:
-                    options.append((hypothesis.score + float(logprob[token]), history,
-                                    hypothesis, int(token), float(np.exp(logprob[token]))))
+                decoders.append(projected[decoder_input])
+            options = []
+            if joiner_batch == 1:
+                for (history, hypothesis), decoder in zip(items, decoders, strict=True):
+                    logits = run("joiner", {"encoder_out": frame[None], "decoder_out": decoder})["logit"][0]
+                    options.extend(_candidates(history, hypothesis, logits, beam))
+            else:
+                for start in range(0, len(items), joiner_batch):
+                    chunk = items[start:start + joiner_batch]
+                    chunk_decoders = decoders[start:start + joiner_batch]
+                    # The Context has a fixed batch. Padded rows are discarded.
+                    encoder_batch = np.repeat(frame[None], joiner_batch, axis=0)
+                    decoder_batch = np.concatenate(
+                        chunk_decoders + [chunk_decoders[-1]] * (joiner_batch - len(chunk)), axis=0)
+                    logits_batch = run("joiner", {"encoder_out": encoder_batch,
+                                                  "decoder_out": decoder_batch})["logit"]
+                    for index, (history, hypothesis) in enumerate(chunk):
+                        options.extend(_candidates(history, hypothesis, logits_batch[index], beam))
             active = {}
             for score, history, old, token, probability in islice(sorted(options, key=lambda x: -x[0]), beam):
                 if token != 0 and token != unknown:

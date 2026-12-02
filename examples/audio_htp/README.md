@@ -156,7 +156,7 @@ Encoder 适配把左上下文 padding mask 和 processed length 更新移到宿�
   --ort-lib "$ORT_ANDROID/lib/libonnxruntime.so" --audio "$zip_src/test_wavs" \
   --tokens "$zip_src/tokens.txt" --keywords "$zip_src/test_wavs/keywords.txt" \
   --labels examples/audio_htp/zipformer-labels.json \
-  --wav en_0.wav --wav en_1.wav --wav zh_3.wav --wav zh_4.wav --wav zh_5.wav --wav silence.wav \
+  --wav en_0.wav --wav en_1.wav --wav zh_3.wav --wav zh_4.wav --wav zh_5.wav --wav zh_6.wav --wav silence.wav \
   --output "$zip_work/comparison"
 ```
 
@@ -172,6 +172,37 @@ Encoder 适配把左上下文 padding mask 和 processed length 更新移到宿�
 
 报告保存唤醒词序列、匹配输入的逐张量误差和每张图的时延。单帧或单 chunk 推理耗时与 320 ms 流式步长分别记录。
 
+### 优化版本：batch-4 joiner 与 W16 decoder/joiner
+
+joiner 只有 3 个节点，固定 batch one 时每次调用的固定开销占主导。`batch_joiner.py` 从 baseline 的 48 条单样本校准生成 batch-4 ONNX 和 12 组校准：
+
+```sh
+.venv/bin/python -m examples.audio_htp.batch_joiner \
+  "$zip_src/joiner-epoch-13-avg-2-chunk-16-left-64.onnx" \
+  "$zip_work/joiner/calibration" "$zip_work/joiner/batch4" --batch 4
+```
+
+decoder 和 joiner 改用 W16 权重，encoder 保持 W8：
+
+```sh
+dec="$zip_work/decoder/htp"
+"$AIMET_PY" -m examples.audio_htp.quantize "$dec/model.onnx" "$dec/calibration" \
+  "$zip_work/decoder/htp16" --weight-bits 16
+convert_htp "$dec/model.onnx" "$zip_work/decoder/htp16/htp.encodings" "$zip_work/decoder/htp16"
+jo="$zip_work/joiner"
+"$AIMET_PY" -m examples.audio_htp.quantize "$jo/batch4/model.onnx" "$jo/batch4/calibration" \
+  "$zip_work/joiner/htp4w16" --weight-bits 16
+convert_htp "$jo/batch4/model.onnx" "$zip_work/joiner/htp4w16/htp.encodings" "$zip_work/joiner/htp4w16"
+for graph in encoder decoder joiner; do mkdir -p "$zip_work/$graph/optimized"; done
+cp "$zip_work/encoder/htp/context.bin" "$zip_work/encoder/optimized/context.bin"
+cp "$zip_work/decoder/htp16/context.bin" "$zip_work/decoder/optimized/context.bin"
+cp "$zip_work/joiner/htp4w16/context.bin" "$zip_work/joiner/optimized/context.bin"
+```
+
+用 `--variant optimized` 运行上一节命令，并保留 `--wav zh_6.wav`。`run.py` 从 Context 的 joiner 输入形状自动识别 batch 4，不需要额外参数。
+
+optimized 在 7 条（6 条正样本加静音）上 7/7 一致，argmax 247/247；baseline 7/7、argmax 246/247。decoder MAE 0.01799 -> 0.00360，joiner logit MAE 0.03740 -> 0.00219。按 320 ms 块折算 p50 12.22 -> 10.15 ms，joiner 调用 13.9 -> 8.0 次/块，Context 合计 5.34 -> 5.53 MB。详细表格和负对照见 [实测记录](../../docs/experiments/audio-htp.md)。
+
 ## 实测结果
 
-同机 CPU FP32 对照的完整表格和逐张量误差见 [真机验收数据](../../docs/experiments/audio-htp.md)。Smart Turn 的 HTP p50 为 23.16 ms，CPU FP32 为 246.89 ms，32/32 判定一致；Zipformer encoder 的 HTP p50 为 5.01 ms，CPU FP32 为 27.44 ms，6/6 逐音频输出一致，joiner argmax 246/247。所有时延只覆盖设备端同步图调用。
+同机 CPU FP32 对照的完整表格和逐张量误差见 [真机验收数据](../../docs/experiments/audio-htp.md)。Smart Turn 的 HTP p50 为 23.16 ms，CPU FP32 为 246.89 ms，32/32 判定一致；Zipformer baseline 在 7 条上 7/7 一致、joiner argmax 246/247，优化版 7/7、argmax 247/247，320 ms 块估算 12.22 -> 10.15 ms。所有时延只覆盖设备端同步图调用。
